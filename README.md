@@ -78,8 +78,9 @@ petrify generate LOG...   write the policy (stdout, or -o FILE)
 ```
 
 `LOG` is a file, a directory (walked recursively, the way CloudTrail and flow
-logs land in S3), or `-` for stdin. Gzip is read transparently and the format
-is detected; `--format` overrides it.
+logs land in S3), or `-` for stdin, and may be behaviour saved by
+`show --json`. Gzip is read transparently and the format is detected;
+`--format` overrides it.
 
 **One subject at a time.** A log usually covers several actors, and a policy
 that blends them is too broad for each. petrify calls the actor the *subject*:
@@ -152,8 +153,23 @@ and the notes, which still go to stderr as well:
 `[]` means it hides no permission's use, and `null` that the log cannot say
 which. A permission absent from `allowed` was not seen; whether it was unused
 depends on whether any limit covers it. Fields may be added within a version,
-never removed or changed in meaning. Flow and syscall logs have no JSON form
-yet.
+never removed or changed in meaning; a file of a later version is refused.
+Flow and syscall logs have no JSON form yet.
+
+**Saved behaviour is read like a log.** Give a saved file to `show` or
+`generate`, alone, with other saved files, or with raw logs of the same
+platform. Counts add up and first and last seen widen, so a policy can be
+built from last month plus this week without keeping every raw log, and
+`show --json` over them writes the two combined:
+
+```sh
+petrify show --json november.json AWSLogs/2026/12/ > to-date.json
+petrify generate to-date.json -s my-role -o policy.json
+```
+
+The notes of the logs a file was saved from come back with it, on stderr and
+in anything saved from it again. Saved Kubernetes API behaviour leads to RBAC
+roles without `--policy k8s-rbac`.
 
 ### Permissions from cloud audit logs
 

@@ -166,10 +166,15 @@ pub struct Notes(Vec<(String, u64)>);
 
 impl Notes {
     pub fn add(&mut self, note: impl AsRef<str>) {
+        self.add_times(note, 1);
+    }
+
+    /// The note, as if added `times` times.
+    pub fn add_times(&mut self, note: impl AsRef<str>, times: u64) {
         let note = note.as_ref();
         match self.0.iter_mut().find(|(seen, _)| seen == note) {
-            Some((_, count)) => *count += 1,
-            None => self.0.push((note.to_string(), 1)),
+            Some((_, count)) => *count += times,
+            None => self.0.push((note.to_string(), times)),
         }
     }
 
