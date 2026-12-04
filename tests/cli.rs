@@ -180,6 +180,91 @@ fn show_json_for_kubernetes_and_its_notes() {
     );
 }
 
+/// `show --json` of these arguments, written to `dir/name`.
+fn save(dir: &std::path::Path, name: &str, args: &[&str]) -> (String, String) {
+    let run = petrify(&[&["show", "--json"], args].concat());
+    assert_eq!(run.code, 0, "{}", run.err);
+    let path = dir.join(name);
+    std::fs::write(&path, &run.out).unwrap();
+    (path.to_str().unwrap().to_string(), run.out)
+}
+
+#[test]
+fn saved_behaviour_reads_back_as_it_was() {
+    let dir = scratch("saved_round_trip");
+    let log = fixture("cloudtrail.json");
+    let (saved, text) = save(&dir, "aws.json", &[&log]);
+    assert_eq!(petrify(&["show", "--json", &saved]).out, text);
+    for args in [
+        ["show", "-s", "orders-api"],
+        ["generate", "-s", "orders-api"],
+    ] {
+        let from_log = petrify(&[&args[..], &[&log]].concat());
+        assert_eq!(petrify(&[&args[..], &[&saved]].concat()).out, from_log.out);
+    }
+
+    // Saved Kubernetes API behaviour becomes RBAC without --policy.
+    let log = fixture("k8s-audit-rbac.log");
+    let (saved, text) = save(&dir, "k8s.json", &["--policy", "k8s-rbac", &log]);
+    assert_eq!(petrify(&["show", "--json", &saved]).out, text);
+    let sa = "orders:orders-api";
+    let from_log = petrify(&["generate", "-p", "k8s-rbac", "-s", sa, &log]);
+    assert_eq!(petrify(&["generate", "-s", sa, &saved]).out, from_log.out);
+}
+
+#[test]
+fn saved_behaviour_combines_with_logs() {
+    let dir = scratch("saved_combines");
+    let log = fixture("cloudtrail.json");
+    let (saved, _) = save(&dir, "orders.json", &["-s", "orders-api", &log]);
+    let document = json_of(&petrify(&["show", "--json", &saved, &log]));
+    // Both principals, with orders-api's behaviour counted twice.
+    let orders = &document["subjects"][0];
+    assert_eq!(document["subjects"].as_array().unwrap().len(), 2);
+    assert_eq!(orders["events"], 66);
+    let list = orders["allowed"].as_array().unwrap();
+    let bucket = list
+        .iter()
+        .find(|used| used["permission"] == "s3:ListBucket")
+        .unwrap();
+    assert_eq!(bucket["calls"], 2);
+    assert_eq!(bucket["resources"][0]["count"], 2);
+    assert_eq!(bucket["resources"][0]["first"], "2026-11-01T12:00:00Z");
+    assert_eq!(document["formats"], json!(["cloudtrail"]));
+
+    // Read from stdin too.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_petrify"))
+        .args(["show", "-s", "orders-api", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let text = std::fs::read(&saved).unwrap();
+    child.stdin.take().unwrap().write_all(&text).unwrap();
+    let run = finish(child.wait_with_output().unwrap());
+    assert!(run.out.contains("(33 events, cloudtrail)"), "{}", run.out);
+
+    let run = petrify(&["show", &saved, &fixture("gcp-audit.json")]);
+    assert_eq!(run.code, 1);
+    assert!(run.err.contains(
+        "is a gcp-audit log, which cannot be combined with the saved aws behaviour before it"
+    ));
+
+    let later = dir.join("later.json");
+    std::fs::write(
+        &later,
+        r#"{"petrify": "behavior", "version": 2, "provider": "aws", "formats": ["cloudtrail"]}"#,
+    )
+    .unwrap();
+    let run = petrify(&["show", later.to_str().unwrap()]);
+    assert_eq!(run.code, 1);
+    assert!(
+        run.err.contains("written by a later petrify"),
+        "{}",
+        run.err
+    );
+}
+
 #[test]
 fn generate_refuses_to_blend_subjects() {
     let run = petrify(&["generate", &fixture("cloudtrail.json")]);

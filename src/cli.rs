@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
+use crate::cloud::saved;
 use crate::events::{Arch, Error, Limit, Notes, Provider, Result};
 use crate::inputs::expand;
 use crate::sources::{
@@ -342,7 +343,12 @@ fn run(command: &Command, notes: &mut Notes) -> Result<()> {
             ))
         }
         Command::Generate(options) => {
-            let policy = common.policy.unwrap_or(Policy::default_for(first));
+            // Saved Kubernetes API behaviour can only become RBAC, whatever
+            // the audit log's usual policy.
+            let policy = common.policy.unwrap_or(match collector.kind() {
+                Kind::Api(Provider::Kubernetes) => Policy::K8sRbac,
+                _ => Policy::default_for(first),
+            });
             let (document, warnings) = collector.policy(policy, &chosen, options)?;
             warnings.iter().for_each(|warning| notes.add(warning));
             let text = serde_json::to_string_pretty(&document).expect("JSON value") + "\n";
@@ -538,14 +544,30 @@ fn collect(options: &Common, notes: &mut Notes) -> Result<(Collector, Format, BT
     } else {
         aws_flow::field_names(&options.fields).map_err(Error)?
     };
-    let mut collector: Option<(Format, Collector)> = None;
+    let mut collector: Option<(Format, String, Collector)> = None;
     let mut formats = BTreeSet::new();
     for input in expand(&options.logs)? {
         let named = |error: io::Error| Error(format!("{}: {error}", input.name));
-        let detected = match options.format {
-            Some(format) => Some(format),
-            None => Format::detect(&input.head().map_err(named)?),
+        let head = match options.format {
+            Some(_) => None,
+            None => Some(input.head().map_err(named)?),
         };
+        if head.as_deref().is_some_and(saved::sniff) {
+            let refused = |error: String| Error(format!("{}: {error}", input.name));
+            let saved = saved::read(&mut *input.open().map_err(named)?).map_err(refused)?;
+            let what = format!("saved {} behaviour", saved.provider.name());
+            let kind = Kind::Api(saved.provider);
+            let into = admit(&mut collector, &input.name, saved.formats[0], kind, what)?;
+            let Collector::Api(into) = into else {
+                unreachable!("admitted as API behaviour")
+            };
+            saved.feed(into, notes).map_err(refused)?;
+            formats.extend(saved.formats);
+            continue;
+        }
+        let detected = options
+            .format
+            .or_else(|| head.as_deref().and_then(Format::detect));
         // Fields are only named for a log that has lost its header, which
         // is also what makes it undetectable.
         let assumed = (!fields.is_empty()).then_some(Format::AwsFlow);
@@ -561,25 +583,38 @@ fn collect(options: &Common, notes: &mut Notes) -> Result<(Collector, Format, BT
         let kind = wanted
             .filter(|kind| format.offers(*kind))
             .unwrap_or(format.kind());
-        let (first, collector) = collector.get_or_insert_with(|| (format, Collector::new(kind)));
-        if collector.kind() != kind {
-            return Err(Error(format!(
-                "{} is a {} log, which cannot be combined with the {} log before it; \
-                 run petrify once per kind of log",
-                input.name,
-                format.name(),
-                first.name(),
-            )));
-        }
+        let what = format!("{} log", format.name());
+        let into = admit(&mut collector, &input.name, format, kind, what)?;
         formats.insert(format);
-        collector
-            .feed(format, &mut *input.open().map_err(named)?, &fields, notes)
+        into.feed(format, &mut *input.open().map_err(named)?, &fields, notes)
             .map_err(named)?;
     }
     match collector {
-        Some((first, collector)) => Ok((collector, first, formats)),
+        Some((first, _, collector)) => Ok((collector, first, formats)),
         None => Err(Error("no readable logs given".to_string())),
     }
+}
+
+/// The collector for a `kind` of behaviour, made by the first input and
+/// refusing any later one of another kind. `what` names the input's
+/// contents for that refusal: `cloudtrail log`, `saved aws behaviour`.
+fn admit<'a>(
+    slot: &'a mut Option<(Format, String, Collector)>,
+    name: &str,
+    format: Format,
+    kind: Kind,
+    what: String,
+) -> Result<&'a mut Collector> {
+    let (_, first, collector) =
+        slot.get_or_insert_with(|| (format, what.clone(), Collector::new(kind)));
+    if collector.kind() != kind {
+        let article = if what.ends_with(" log") { "a " } else { "" };
+        return Err(Error(format!(
+            "{name} is {article}{what}, which cannot be combined with the {first} before it; \
+             run petrify once per kind of log"
+        )));
+    }
+    Ok(collector)
 }
 
 /// The subjects the patterns select; `None` when the user has to decide.

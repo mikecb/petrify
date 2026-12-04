@@ -108,10 +108,9 @@ can I remove?", and answering it needs no new log format.
 - **`petrify diff POLICY LOG`.** Given the policy in force and the log, list
   what is granted but never used, and what was used but is not granted.
 - **Saved behaviour.** `show --json` writes the observed behaviour of API
-  logs to a file. Still to do: the same for flows and syscalls, and reading
-  it back, merging several (`petrify merge`) and generating from them, so a
-  policy can be built from last month plus this week without keeping every
-  raw log.
+  logs to a file, and a saved file is read back like a log, alone or with
+  others and with raw logs. Still to do: the same for flows and syscalls,
+  and forgetting what has not been seen for a given time when combining.
 - **Time and frequency.** Each permission and resource now carries how often
   it was used and when first and last. Still to do: `--since` / `--until`,
   and marking behaviour seen only once or only long ago, which is where both

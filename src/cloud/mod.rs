@@ -10,6 +10,7 @@ pub mod aws;
 pub mod azure;
 pub mod gcp;
 pub mod kubernetes;
+pub mod saved;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +94,17 @@ impl Provider {
             Provider::Azure => "azure",
             Provider::Kubernetes => "kubernetes",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<Provider> {
+        [
+            Provider::Aws,
+            Provider::Gcp,
+            Provider::Azure,
+            Provider::Kubernetes,
+        ]
+        .into_iter()
+        .find(|provider| provider.name() == name)
     }
 
     /// The service a permission belongs to: `s3` in `s3:GetObject`, `storage`
