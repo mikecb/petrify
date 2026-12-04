@@ -28,12 +28,16 @@ narrow policy to find, and petrify says so rather than write a broad one.
 $ petrify show cloudtrail/ --subject orders-api
 arn:aws:iam::111122223333:role/orders-api  (30 events, cloudtrail)
 
-API calls: 13 actions across 9 services
+API calls: 13 actions across 9 services, at 2026-11-01T12:00:00Z
   dynamodb:Query        2  arn:aws:dynamodb:us-east-1:111122223333:table/Orders (1), ...
   s3:GetObject         16  arn:aws:s3:::orders-data/config/app.json (1), ... +13 more
   ...
 Denied (left out of the policy unless --include-denied):
   s3:DeleteObject       1  arn:aws:s3:::orders-data/exports/old.csv (1)
+
+What this log cannot show:
+  - Data events (S3 object reads, writes and listings, Lambda invocations, ...
+  - Permissions checked without an API call of their own, iam:PassRole above all, ...
 
 $ petrify generate cloudtrail/ --subject orders-api -o policy.json
 petrify: wrote IAM policy to policy.json for arn:aws:iam::111122223333:role/orders-api from 30 events
@@ -84,6 +88,72 @@ a log, `show` lists them and `generate` refuses until you pick with `--subject`
 (a substring, or a glob such as `'*'`; repeatable).
 
 Notes about guesses and gaps go to stderr, so stdout is always just the policy.
+
+**Behaviour as data.** For cloud and Kubernetes API logs, `show --json` writes
+what was observed instead of a summary, for another program to compare with
+what is granted, or to keep:
+
+```sh
+petrify show --json AWSLogs/ > behavior.json
+```
+
+Every subject is included unless `--subject` picks some, and each is kept
+separate. For each, every permission used (`allowed`) and refused (`denied`),
+how many calls, the resources it was used on, how many times each, and the
+first and last time, in UTC, where the log records times. Then what the log cannot show
+(`limits`, below), each with the permissions it hides where that is known,
+and the notes, which still go to stderr as well:
+
+```json
+{
+  "petrify": "behavior",
+  "version": 1,
+  "provider": "aws",
+  "formats": ["cloudtrail"],
+  "first": "2026-11-01T12:00:00Z",
+  "last": "2026-11-01T12:00:00Z",
+  "subjects": [
+    {
+      "subject": "arn:aws:iam::111122223333:role/orders-api",
+      "events": 33,
+      "first": "2026-11-01T12:00:00Z",
+      "last": "2026-11-01T12:00:00Z",
+      "allowed": [
+        {
+          "permission": "s3:ListBucket",
+          "calls": 1,
+          "resources": [
+            {
+              "resource": "arn:aws:s3:::orders-data",
+              "count": 1,
+              "first": "2026-11-01T12:00:00Z",
+              "last": "2026-11-01T12:00:00Z"
+            }
+          ]
+        }
+      ],
+      "denied": []
+    }
+  ],
+  "limits": [
+    {
+      "format": "cloudtrail",
+      "id": "no-call-of-its-own",
+      "text": "Permissions checked without an API call of their own, iam:PassRole above all, are never recorded",
+      "permissions": ["iam:PassRole"]
+    }
+  ],
+  "notes": []
+}
+```
+
+(Shortened: the real output lists every permission and limit.) A limit's
+`permissions` are globs over the permission names (`*` matches anything);
+`[]` means it hides no permission's use, and `null` that the log cannot say
+which. A permission absent from `allowed` was not seen; whether it was unused
+depends on whether any limit covers it. Fields may be added within a version,
+never removed or changed in meaning. Flow and syscall logs have no JSON form
+yet.
 
 ### Permissions from cloud audit logs
 
@@ -473,7 +543,8 @@ needs is for you to judge.
   and `--validation-action warn,audit` for Kubernetes; for IAM and firewall
   rules, apply to one instance and run petrify on the new logs, where denied
   calls and rejected flows show up by name.
-- **Audit logs omit things.**
+- **Audit logs omit things.** `show` lists what each log in hand cannot
+  show, and `show --json` gives it as data.
   - CloudTrail records data events (S3 objects, Lambda invokes, DynamoDB
     items) only if the trail is set to, and never records permissions that
     are checked without an API call of their own, `iam:PassRole` above all.

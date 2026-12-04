@@ -19,8 +19,8 @@ use std::io::{self, BufRead};
 
 use serde_json::Value;
 
-use crate::events::{ApiCall, Notes};
-use crate::sources::{json_documents, text};
+use crate::events::{ApiCall, Limit, Notes};
+use crate::sources::{json_documents, text, timestamp};
 
 const UPN: &str = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn";
 const OBJECT_ID: &str = "http://schemas.microsoft.com/identity/claims/objectidentifier";
@@ -39,6 +39,27 @@ const NOT_OPERATIONS: [&str; 7] = [
 pub fn sniff(head: &str) -> bool {
     head.contains("\"operationName\"") && head.contains("\"authorization\"")
 }
+
+/// What the Activity Log does not record.
+pub const LIMITS: &[Limit] = &[
+    Limit {
+        id: "reads",
+        text: "Reads are not recorded",
+        permissions: Some(&["*/read"]),
+    },
+    Limit {
+        id: "data-plane",
+        text: "Data-plane operations (reading a blob or a secret) are logged by the resource \
+               itself, not here",
+        permissions: None,
+    },
+    Limit {
+        id: "denials",
+        text: "A request refused for lack of permission produces no record, so nothing is \
+               shown as denied",
+        permissions: Some(&[]),
+    },
+];
 
 pub fn parse(
     reader: &mut dyn BufRead,
@@ -109,6 +130,10 @@ fn emit_call(record: &Value, emit: &mut dyn FnMut(ApiCall)) {
         action: action.to_string(),
         resources: vec![scope.to_string()],
         denied: false,
+        // `eventTimestamp` from the API, `time` in exports.
+        time: plain(record, "eventTimestamp")
+            .or_else(|| text(record, "time"))
+            .and_then(timestamp),
     });
 }
 

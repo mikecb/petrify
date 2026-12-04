@@ -13,13 +13,47 @@ pub mod kubernetes;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::events::{ApiCall, Provider};
+use serde_json::{Value, json};
+
+use crate::events::{ApiCall, Limit, Provider};
+use crate::sources::rfc3339;
 use crate::text::{commas, plural, top};
 
 pub const SUBJECT: &str = "principal";
 
-/// Permission -> how often each resource was touched.
-type Uses = BTreeMap<String, BTreeMap<String, u64>>;
+/// How often a permission was used on one resource, and when first and last,
+/// where the log gives times.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Seen {
+    pub count: u64,
+    pub first: Option<f64>,
+    pub last: Option<f64>,
+}
+
+impl Seen {
+    fn add(&mut self, other: Seen) {
+        self.count += other.count;
+        self.first = earliest(self.first, other.first);
+        self.last = latest(self.last, other.last);
+    }
+}
+
+fn earliest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
+}
+
+fn latest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => a.or(b),
+    }
+}
+
+/// Permission -> each resource it was used on.
+pub type Uses = BTreeMap<String, BTreeMap<String, Seen>>;
 /// (permission, whether it was refused) -> number of calls. Kept apart from
 /// the resources because one call can touch several.
 type Calls = BTreeMap<(String, bool), u64>;
@@ -51,6 +85,16 @@ impl Behavior {
 }
 
 impl Provider {
+    /// How `show --json` names the platform.
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Aws => "aws",
+            Provider::Gcp => "gcp",
+            Provider::Azure => "azure",
+            Provider::Kubernetes => "kubernetes",
+        }
+    }
+
     /// The service a permission belongs to: `s3` in `s3:GetObject`, `storage`
     /// in `storage.objects.get`, `Microsoft.Storage` in
     /// `Microsoft.Storage/storageAccounts/write`, and the API group `apps`
@@ -94,8 +138,13 @@ impl Collector {
             .or_default() += 1;
         let uses = if event.denied { denied } else { allowed };
         let resources = uses.entry(event.action).or_default();
+        let once = Seen {
+            count: 1,
+            first: event.time,
+            last: event.time,
+        };
         for resource in event.resources {
-            *resources.entry(resource).or_default() += 1;
+            resources.entry(resource).or_default().add(once);
         }
     }
 
@@ -121,14 +170,108 @@ impl Collector {
             for (from, into) in [(allowed, &mut merged.allowed), (denied, &mut merged.denied)] {
                 for (action, resources) in from {
                     let target = into.entry(action.clone()).or_default();
-                    for (resource, count) in resources {
-                        *target.entry(resource.clone()).or_default() += count;
+                    for (resource, seen) in resources {
+                        target.entry(resource.clone()).or_default().add(*seen);
                     }
                 }
             }
         }
         merged
     }
+}
+
+impl Behavior {
+    /// The first and last time anything was seen, where the log gives times.
+    pub fn span(&self) -> (Option<f64>, Option<f64>) {
+        let mut all = Seen::default();
+        for resources in self.allowed.values().chain(self.denied.values()) {
+            resources.values().for_each(|seen| all.add(*seen));
+        }
+        (all.first, all.last)
+    }
+}
+
+/// The behaviour of each subject as data: what `show --json` writes.
+///
+/// One entry per subject, never merged, each listing every permission it
+/// used and was refused, on what, how often, and when first and last. With
+/// it, what the logs could not show (`limits`) and the notes made reading
+/// them. The shape is versioned by `version`; a field is only ever added.
+pub fn document(
+    collector: &Collector,
+    subjects: &[String],
+    formats: &[&str],
+    limits: &[(&str, &Limit)],
+    notes: &[(&str, u64)],
+) -> Value {
+    let time = |t: Option<f64>| t.map_or(Value::Null, |t| json!(rfc3339(t)));
+    let uses = |behavior: &Behavior, denied: bool| -> Vec<Value> {
+        let uses = if denied {
+            &behavior.denied
+        } else {
+            &behavior.allowed
+        };
+        uses.iter()
+            .map(|(permission, resources)| {
+                json!({
+                    "permission": permission,
+                    "calls": behavior.calls.get(&(permission.clone(), denied)).copied().unwrap_or(0),
+                    "resources": resources
+                        .iter()
+                        .map(|(resource, seen)| json!({
+                            "resource": resource,
+                            "count": seen.count,
+                            "first": time(seen.first),
+                            "last": time(seen.last),
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    };
+    let mut all = Seen::default();
+    let entries: Vec<Value> = subjects
+        .iter()
+        .map(|subject| {
+            let behavior = collector.behavior(std::slice::from_ref(subject));
+            let (first, last) = behavior.span();
+            all.add(Seen {
+                count: 0,
+                first,
+                last,
+            });
+            json!({
+                "subject": subject,
+                "events": collector.subjects().get(subject).copied().unwrap_or(0),
+                "first": time(first),
+                "last": time(last),
+                "allowed": uses(&behavior, false),
+                "denied": uses(&behavior, true),
+            })
+        })
+        .collect();
+    json!({
+        "petrify": "behavior",
+        "version": 1,
+        "provider": collector.provider().name(),
+        "formats": formats,
+        "first": time(all.first),
+        "last": time(all.last),
+        "subjects": entries,
+        "limits": limits
+            .iter()
+            .map(|(format, limit)| json!({
+                "format": format,
+                "id": limit.id,
+                "text": limit.text,
+                "permissions": limit.permissions,
+            }))
+            .collect::<Vec<_>>(),
+        "notes": notes
+            .iter()
+            .map(|(note, count)| json!({"note": note, "count": count}))
+            .collect::<Vec<_>>(),
+    })
 }
 
 pub fn describe(behavior: &Behavior) -> String {
@@ -142,6 +285,15 @@ pub fn describe(behavior: &Behavior) -> String {
         plural(behavior.allowed.len() as u64, "action"),
         plural(services.len() as u64, "service"),
     )];
+    match behavior.span() {
+        (Some(first), Some(last)) if first == last => {
+            lines[0].push_str(&format!(", at {}", rfc3339(first)));
+        }
+        (Some(first), Some(last)) => {
+            lines[0].push_str(&format!(", {} to {}", rfc3339(first), rfc3339(last)));
+        }
+        _ => {}
+    }
     lines.extend(table(&behavior.allowed, &behavior.calls, false));
     if !behavior.denied.is_empty() {
         lines.push(String::new());
@@ -155,9 +307,13 @@ fn table(uses: &Uses, calls: &Calls, denied: bool) -> Vec<String> {
     let width = uses.keys().map(String::len).max().unwrap_or(0);
     uses.iter()
         .map(|(action, resources)| {
+            let counts: BTreeMap<String, u64> = resources
+                .iter()
+                .map(|(resource, seen)| (resource.clone(), seen.count))
+                .collect();
             let count = calls.get(&(action.clone(), denied)).copied().unwrap_or(0);
             let calls = commas(count);
-            format!("  {action:<width$}  {calls:>7}  {}", top(resources, 3))
+            format!("  {action:<width$}  {calls:>7}  {}", top(&counts, 3))
         })
         .collect()
 }
@@ -182,6 +338,7 @@ pub(crate) mod testing {
             action: action.to_string(),
             resources: vec![resource.to_string()],
             denied,
+            time: None,
         }
     }
 
@@ -211,6 +368,70 @@ mod tests {
         let both = collector.behavior(&["app".to_string(), "other".to_string()]);
         assert_eq!(both.allowed.len(), 2);
         assert_eq!(both.subjects, ["app", "other"]);
+    }
+
+    #[test]
+    fn first_and_last_seen_survive_merging_subjects() {
+        let at = |time: f64, subject: &str| ApiCall {
+            subject: subject.into(),
+            time: Some(time),
+            ..call("s3:GetObject", "arn:aws:s3:::b/k", false)
+        };
+        let mut collector = Collector::new(Provider::Aws);
+        collector.add(at(200.0, "app"));
+        collector.add(at(100.0, "app"));
+        collector.add(at(300.0, "other"));
+        collector.add(call("s3:GetObject", "arn:aws:s3:::b/k", false));
+
+        let app = collector.behavior(&["app".to_string()]);
+        let seen = app.allowed["s3:GetObject"]["arn:aws:s3:::b/k"];
+        // The untimed call counts, but moves neither end.
+        assert_eq!(
+            (seen.count, seen.first, seen.last),
+            (3, Some(100.0), Some(200.0))
+        );
+        let both = collector.behavior(&["app".to_string(), "other".to_string()]);
+        assert_eq!(both.span(), (Some(100.0), Some(300.0)));
+        assert!(describe(&both).starts_with(
+            "API calls: 1 action across 1 service, 1970-01-01T00:01:40Z to 1970-01-01T00:05:00Z\n"
+        ));
+    }
+
+    #[test]
+    fn document_keeps_subjects_apart() {
+        let mut collector = Collector::new(Provider::Aws);
+        collector.add(call("s3:GetObject", "arn:aws:s3:::b/k", false));
+        collector.add(ApiCall {
+            subject: "other".into(),
+            time: Some(0.0),
+            ..call("sqs:SendMessage", "*", true)
+        });
+        let limit = Limit {
+            id: "example",
+            text: "Example",
+            permissions: None,
+        };
+        let subjects = ["app".to_string(), "other".to_string()];
+        let document = document(
+            &collector,
+            &subjects,
+            &["cloudtrail"],
+            &[("cloudtrail", &limit)],
+            &[("a note", 2)],
+        );
+        assert_eq!(document["provider"], "aws");
+        assert_eq!(document["first"], "1970-01-01T00:00:00Z");
+        let [app, other] = document["subjects"].as_array().unwrap().as_slice() else {
+            panic!("two subjects")
+        };
+        assert_eq!(app["allowed"][0]["permission"], "s3:GetObject");
+        assert_eq!(app["allowed"][0]["resources"][0]["count"], 1);
+        assert_eq!(app["first"], Value::Null);
+        assert_eq!(app["denied"], json!([]));
+        assert_eq!(other["allowed"], json!([]));
+        assert_eq!(other["denied"][0]["permission"], "sqs:SendMessage");
+        assert_eq!(document["limits"][0]["permissions"], Value::Null);
+        assert_eq!(document["notes"], json!([{"note": "a note", "count": 2}]));
     }
 
     #[test]

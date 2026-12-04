@@ -25,8 +25,8 @@ use std::io::{self, BufRead};
 
 use serde_json::Value;
 
-use crate::events::{ApiCall, Notes, PodSpec, Workload};
-use crate::sources::{json_documents, text};
+use crate::events::{ApiCall, Limit, Notes, PodSpec, Workload};
+use crate::sources::{json_documents, text, timestamp};
 
 pub fn sniff(head: &str) -> bool {
     head.contains("audit.k8s.io/")
@@ -44,6 +44,20 @@ pub fn parse(
 }
 
 /// Every request in the log as the RBAC permission it exercised.
+/// What the API server's audit log does not show of who may call what.
+pub const REQUEST_LIMITS: &[Limit] = &[
+    Limit {
+        id: "no-request-of-its-own",
+        text: "bind, escalate, impersonate and use are checked without a request of their own",
+        permissions: Some(&["*:bind", "*:escalate", "*:impersonate", "*:use"]),
+    },
+    Limit {
+        id: "audit-policy",
+        text: "Requests the audit policy leaves out (level None) are not recorded",
+        permissions: None,
+    },
+];
+
 pub fn parse_requests(
     reader: &mut dyn BufRead,
     notes: &mut Notes,
@@ -123,6 +137,9 @@ fn request(event: &Value, started: &mut HashSet<String>, emit: &mut dyn FnMut(Ap
         action,
         resources: vec![resource],
         denied,
+        time: text(event, "requestReceivedTimestamp")
+            .or_else(|| text(event, "stageTimestamp"))
+            .and_then(timestamp),
     });
 }
 

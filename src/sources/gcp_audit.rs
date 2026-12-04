@@ -13,14 +13,22 @@ use std::io::{self, BufRead};
 
 use serde_json::Value;
 
-use crate::events::{ApiCall, Notes};
-use crate::sources::{json_documents, text};
+use crate::events::{ApiCall, Limit, Notes};
+use crate::sources::{json_documents, text, timestamp};
 
 pub fn sniff(head: &str) -> bool {
     head.contains("cloudaudit.googleapis.com")
         || head.contains("google.cloud.audit.AuditLog")
         || head.contains("protopayload_auditlog")
 }
+
+/// What Cloud Audit Logs do not record unless set up to.
+pub const LIMITS: &[Limit] = &[Limit {
+    id: "data-access",
+    text: "Data Access audit logs, which record most reads and writes of data, are off by \
+           default for every service but BigQuery",
+    permissions: None,
+}];
 
 pub fn parse(
     reader: &mut dyn BufRead,
@@ -39,7 +47,7 @@ fn entries(document: &Value, notes: &mut Notes, emit: &mut dyn FnMut(ApiCall)) {
     } else if let Some(payload) = document
         .get("protoPayload")
         .or_else(|| document.get("protopayload_auditlog"))
-        && calls(payload, emit) == 0
+        && calls(payload, time_of(document), emit) == 0
     {
         notes.add(
             "skipped an audit entry that records no permission check, \
@@ -48,8 +56,19 @@ fn entries(document: &Value, notes: &mut Notes, emit: &mut dyn FnMut(ApiCall)) {
     }
 }
 
+/// When an entry's operation happened: `timestamp` as Cloud Logging and
+/// BigQuery exports name it, or when the entry was received.
+fn time_of(entry: &Value) -> Option<f64> {
+    let field = |key| match entry.get(key) {
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => timestamp(text),
+        _ => None,
+    };
+    field("timestamp").or_else(|| field("receiveTimestamp"))
+}
+
 /// Emit each permission check in an entry; returns how many there were.
-fn calls(payload: &Value, emit: &mut dyn FnMut(ApiCall)) -> usize {
+fn calls(payload: &Value, time: Option<f64>, emit: &mut dyn FnMut(ApiCall)) -> usize {
     let identity = payload.get("authenticationInfo").unwrap_or(&Value::Null);
     // The email is redacted in some entries, and absent for identities from
     // outside Google, which are named by `principalSubject` instead.
@@ -75,6 +94,7 @@ fn calls(payload: &Value, emit: &mut dyn FnMut(ApiCall)) -> usize {
             resources: vec![resource.to_string()],
             // `granted` is left out of the JSON altogether when it is false.
             denied: check.get("granted").and_then(Value::as_bool) != Some(true),
+            time,
         });
     }
     found

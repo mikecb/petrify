@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
-use crate::events::{Arch, Error, Notes, Provider, Result};
+use crate::events::{Arch, Error, Limit, Notes, Provider, Result};
 use crate::inputs::expand;
 use crate::sources::{
     Format, Kind, auditd, aws_flow, azure_activity, azure_flow, cloudtrail, gcp_audit, gcp_flow,
@@ -37,7 +37,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Summarise the observed behaviour
-    Show(Common),
+    Show(Show),
     /// Write a policy allowing only the observed behaviour
     Generate(Generate),
 }
@@ -72,6 +72,18 @@ struct Common {
     /// rules, and a Kubernetes audit log can become RBAC roles
     #[arg(short, long, value_enum)]
     policy: Option<Policy>,
+}
+
+#[derive(Args)]
+struct Show {
+    #[command(flatten)]
+    common: Common,
+
+    /// Write the behaviour as JSON instead: every subject (or those --subject
+    /// picks), each kept separate, with what the log cannot show. Cloud and
+    /// Kubernetes API logs only
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -235,10 +247,19 @@ pub fn main() -> ExitCode {
 
 fn run(command: &Command, notes: &mut Notes) -> Result<()> {
     let common = match command {
-        Command::Show(common) => common,
+        Command::Show(show) => &show.common,
         Command::Generate(generate) => &generate.common,
     };
     let (collector, first, formats) = collect(common, notes)?;
+    let limits: Vec<(&str, &Limit)> = formats
+        .iter()
+        .flat_map(|format| {
+            format
+                .limits(collector.kind())
+                .iter()
+                .map(move |limit| (format.name(), limit))
+        })
+        .collect();
     if let Some(policy) = common
         .policy
         .filter(|policy| policy.kind() != collector.kind())
@@ -261,6 +282,23 @@ fn run(command: &Command, notes: &mut Notes) -> Result<()> {
         ));
     }
     let noun = collector.subject_noun();
+
+    if let Command::Show(Show { json: true, .. }) = command {
+        let Collector::Api(api) = &collector else {
+            return Err(Error(
+                "--json is available for cloud and Kubernetes API logs only, for now".to_string(),
+            ));
+        };
+        // A program reading the output wants everyone unless told otherwise.
+        let chosen = match common.subject.is_empty() {
+            true => subjects.keys().cloned().collect(),
+            false => choose(subjects, &common.subject)?.unwrap_or_default(),
+        };
+        let names: Vec<&str> = formats.iter().map(|format| format.name()).collect();
+        let notes: Vec<(&str, u64)> = notes.iter().collect();
+        let document = cloud::document(api, &chosen, &names, &limits, &notes);
+        return print(&(serde_json::to_string_pretty(&document).expect("JSON value") + "\n"));
+    }
 
     let Some(chosen) = choose(subjects, &common.subject)? else {
         let listing = subject_table(subjects, noun);
@@ -291,8 +329,15 @@ fn run(command: &Command, notes: &mut Notes) -> Result<()> {
         Command::Show(_) => {
             let formats: Vec<&str> = formats.iter().map(|format| format.name()).collect();
             let description = collector.describe(&chosen, common)?;
+            let mut unseen = String::new();
+            if !limits.is_empty() {
+                unseen.push_str("\nWhat this log cannot show:\n");
+                for (_, limit) in &limits {
+                    unseen.push_str(&format!("  - {}\n", limit.text));
+                }
+            }
             print(&format!(
-                "{who}  ({events}, {})\n\n{description}\n",
+                "{who}  ({events}, {})\n\n{description}\n{unseen}",
                 formats.join("/")
             ))
         }
