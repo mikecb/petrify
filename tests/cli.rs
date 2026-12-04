@@ -55,6 +55,125 @@ fn show_lists_subjects_when_there_are_several() {
 }
 
 #[test]
+fn show_gives_the_time_span_and_what_the_log_cannot_show() {
+    let run = petrify(&["show", &fixture("azure-activity.json"), "-s", "*"]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    assert!(
+        run.out
+            .contains(", 2026-11-01T12:00:01Z to 2026-11-01T12:00:12Z\n")
+    );
+    assert!(
+        run.out
+            .contains("What this log cannot show:\n  - Reads are not recorded\n")
+    );
+
+    // Other kinds of log list no limits yet.
+    let run = petrify(&["show", &fixture("strace.log")]);
+    assert!(!run.out.contains("cannot show"));
+}
+
+#[test]
+fn show_json_writes_each_subject_apart() {
+    let document = json_of(&petrify(&["show", "--json", &fixture("cloudtrail.json")]));
+    assert_eq!(
+        (
+            &document["petrify"],
+            &document["version"],
+            &document["provider"]
+        ),
+        (&json!("behavior"), &json!(1), &json!("aws"))
+    );
+    assert_eq!(document["formats"], json!(["cloudtrail"]));
+    let subjects: Vec<&str> = document["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|subject| subject["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        subjects,
+        [
+            "arn:aws:iam::111122223333:role/orders-api",
+            "arn:aws:iam::111122223333:user/alice"
+        ]
+    );
+
+    let orders = &document["subjects"][0];
+    assert_eq!(orders["events"], 30);
+    let used = |list: &str, permission: &str| {
+        orders[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|used| used["permission"] == permission)
+            .map(|used| used["resources"].clone())
+    };
+    assert_eq!(
+        used("allowed", "s3:ListBucket"),
+        Some(json!([{
+            "resource": "arn:aws:s3:::orders-data",
+            "count": 1,
+            "first": "2026-11-01T12:00:00Z",
+            "last": "2026-11-01T12:00:00Z",
+        }]))
+    );
+    assert!(used("allowed", "s3:DeleteObject").is_none());
+    assert!(used("denied", "s3:DeleteObject").is_some());
+
+    let limits: Vec<&str> = document["limits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|limit| limit["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(limits, ["data-events", "no-call-of-its-own"]);
+    assert_eq!(
+        document["limits"][1]["permissions"],
+        json!(["iam:PassRole"])
+    );
+
+    // --subject narrows it.
+    let document = json_of(&petrify(&[
+        "show",
+        "--json",
+        "-s",
+        "alice",
+        &fixture("cloudtrail.json"),
+    ]));
+    assert_eq!(document["subjects"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn show_json_for_kubernetes_and_its_notes() {
+    let run = petrify(&[
+        "show",
+        "--json",
+        "--policy",
+        "k8s-rbac",
+        &fixture("k8s-audit-rbac.log"),
+    ]);
+    let document = json_of(&run);
+    assert_eq!(document["provider"], "kubernetes");
+    assert_eq!(document["limits"][0]["id"], "no-request-of-its-own");
+
+    // Notes go into the document as well as to stderr.
+    let run = petrify(&["show", "--json", &fixture("gcp-audit.json")]);
+    let document = json_of(&run);
+    assert_eq!(document["notes"][0]["count"], 1);
+    assert!(run.err.contains("petrify: note:"));
+    assert_eq!(document["first"], "2026-11-01T12:00:01Z");
+    assert_eq!(document["limits"][0]["permissions"], Value::Null);
+
+    // Other kinds of log have no JSON form yet.
+    let run = petrify(&["show", "--json", &fixture("strace.log")]);
+    assert_eq!((run.code, run.out.as_str()), (1, ""));
+    assert!(
+        run.err
+            .contains("--json is available for cloud and Kubernetes API logs only")
+    );
+}
+
+#[test]
 fn generate_refuses_to_blend_subjects() {
     let run = petrify(&["generate", &fixture("cloudtrail.json")]);
     assert_eq!((run.code, run.out.as_str()), (1, ""));
@@ -574,7 +693,8 @@ fn kubernetes_audit_log_becomes_rbac_roles() {
     assert!(run.out.starts_with("The log covers 4 principals."));
     let run = petrify(&["show", &log, "-p", "k8s-rbac", "-s", "orders:orders-api"]);
     assert!(run.out.starts_with(&format!(
-        "{sa}  (22 events, k8s-audit)\n\nAPI calls: 14 actions across 5 services\n"
+        "{sa}  (22 events, k8s-audit)\n\nAPI calls: 14 actions across 5 services, \
+         2026-11-20T16:29:22Z to 2026-11-20T16:29:30Z\n"
     )));
     assert!(run.out.contains("core/secrets:get"));
     assert!(run.out.contains("orders/db-password (1)"));

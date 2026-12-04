@@ -51,6 +51,8 @@ pub struct ApiCall {
     /// when the log does not say.
     pub resources: Vec<String>,
     pub denied: bool,
+    /// When the call was made, in seconds since the epoch, if the log says.
+    pub time: Option<f64>,
 }
 
 /// One unidirectional flow record.
@@ -138,6 +140,21 @@ pub enum Detail {
     Bind,
     Write,
     Read,
+}
+
+/// Something a kind of log never records, however long it is read: what a
+/// policy built from it cannot include, and what its absence from the log
+/// does not show is unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    /// A short, stable name for it, unique within its format.
+    pub id: &'static str,
+    pub text: &'static str,
+    /// The permissions whose use it hides, as globs over the names `show`
+    /// prints (`*` matches anything); empty when it hides none (it is about
+    /// something else, such as denials); `None` when the log cannot say
+    /// which.
+    pub permissions: Option<&'static [&'static str]>,
 }
 
 /// Things worth telling the user that are not errors: skipped lines, guesses

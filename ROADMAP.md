@@ -51,9 +51,11 @@ without reading them line by line.
   names such as `ssm:OpenControlChannel`, `bedrock:Converse` and
   `s3:GetStorageLensDashboardDataInternal` pass straight through, and are
   not what IAM calls those permissions.
-- **Flag what a log cannot show.** When the behaviour implies a permission
-  CloudTrail never records (`iam:PassRole` for `RunInstances` or
-  `CreateFunction`, `kms:Decrypt` behind an encrypted bucket), say so.
+- **Flag what a log cannot show.** `show` now lists what each kind of API log
+  never records, and `show --json` names the permissions each gap hides.
+  Still to do: when the behaviour implies a permission CloudTrail never
+  records (`iam:PassRole` for `RunInstances` or `CreateFunction`,
+  `kms:Decrypt` behind an encrypted bucket), say so for that subject.
 - **Azure reads and data actions.** A role built from the Activity Log has
   neither. Read the resource logs that do record them (storage, Key Vault),
   and fill `DataActions`.
@@ -75,11 +77,15 @@ can I remove?", and answering it needs no new log format.
 
 - **`petrify diff POLICY LOG`.** Given the policy in force and the log, list
   what is granted but never used, and what was used but is not granted.
-- **Saved behaviour.** Write the observed behaviour to a file and merge
-  several (`petrify merge`), so a policy can be built from last month plus
-  this week without keeping every raw log.
-- **Time and frequency.** `--since` / `--until`, and marking behaviour seen
-  only once or only long ago, which is where both mistakes and attacks hide.
+- **Saved behaviour.** `show --json` writes the observed behaviour of API
+  logs to a file. Still to do: the same for flows and syscalls, and reading
+  it back, merging several (`petrify merge`) and generating from them, so a
+  policy can be built from last month plus this week without keeping every
+  raw log.
+- **Time and frequency.** Each permission and resource now carries how often
+  it was used and when first and last. Still to do: `--since` / `--until`,
+  and marking behaviour seen only once or only long ago, which is where both
+  mistakes and attacks hide.
 
 ## 3. More policies from behaviour already collected
 

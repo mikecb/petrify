@@ -12,8 +12,38 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::events::{ApiCall, Notes};
-use crate::sources::{json_documents, text};
+use crate::events::{ApiCall, Limit, Notes};
+use crate::sources::{json_documents, text, timestamp};
+
+/// What CloudTrail does not record.
+pub const LIMITS: &[Limit] = &[
+    Limit {
+        id: "data-events",
+        text: "Data events (S3 object reads, writes and listings, Lambda invocations, \
+               DynamoDB item operations) are recorded only if the trail is set to record them",
+        permissions: Some(&[
+            "s3:*Object*",
+            "s3:ListBucket",
+            "s3:ListMultipartUploadParts",
+            "s3:AbortMultipartUpload",
+            "lambda:InvokeFunction",
+            "dynamodb:GetItem",
+            "dynamodb:BatchGetItem",
+            "dynamodb:PutItem",
+            "dynamodb:UpdateItem",
+            "dynamodb:DeleteItem",
+            "dynamodb:BatchWriteItem",
+            "dynamodb:Query",
+            "dynamodb:Scan",
+        ]),
+    },
+    Limit {
+        id: "no-call-of-its-own",
+        text: "Permissions checked without an API call of their own, iam:PassRole above all, \
+               are never recorded",
+        permissions: Some(&["iam:PassRole"]),
+    },
+];
 
 pub fn sniff(head: &str) -> bool {
     // Azure's Activity Log has an "eventSource" too, but only CloudTrail's
@@ -97,12 +127,14 @@ fn calls(record: &Value, emit: &mut dyn FnMut(ApiCall)) {
     let params = record.get("requestParameters").unwrap_or(&Value::Null);
     let context = Context::new(record, identity);
     let denied = text(record, "errorCode").is_some_and(|code| DENIED.is_match(code));
+    let time = text(record, "eventTime").and_then(timestamp);
     let mut call = |action: String, resources: Vec<String>| {
         emit(ApiCall {
             subject: subject.clone(),
             action: format!("{service}:{action}"),
             resources,
             denied,
+            time,
         })
     };
 
