@@ -54,6 +54,9 @@ fn latest(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 
 /// Permission -> each resource it was used on.
 pub type Uses = BTreeMap<String, BTreeMap<String, Seen>>;
+/// (permission, whether it was refused) -> number of calls. Kept apart from
+/// the resources because one call can touch several.
+type Calls = BTreeMap<(String, bool), u64>;
 
 #[derive(Debug)]
 pub struct Behavior {
@@ -62,6 +65,7 @@ pub struct Behavior {
     pub subjects: Vec<String>,
     pub allowed: Uses,
     pub denied: Uses,
+    calls: Calls,
 }
 
 impl Behavior {
@@ -108,8 +112,8 @@ impl Provider {
 #[derive(Debug)]
 pub struct Collector {
     provider: Provider,
-    /// subject -> (allowed, denied)
-    seen: BTreeMap<String, (Uses, Uses)>,
+    /// subject -> (allowed, denied, calls)
+    seen: BTreeMap<String, (Uses, Uses, Calls)>,
     events: BTreeMap<String, u64>,
 }
 
@@ -128,7 +132,10 @@ impl Collector {
 
     pub fn add(&mut self, event: ApiCall) {
         *self.events.entry(event.subject.clone()).or_default() += 1;
-        let (allowed, denied) = self.seen.entry(event.subject).or_default();
+        let (allowed, denied, calls) = self.seen.entry(event.subject).or_default();
+        *calls
+            .entry((event.action.clone(), event.denied))
+            .or_default() += 1;
         let uses = if event.denied { denied } else { allowed };
         let resources = uses.entry(event.action).or_default();
         let once = Seen {
@@ -153,8 +160,13 @@ impl Collector {
             subjects: subjects.to_vec(),
             allowed: Uses::new(),
             denied: Uses::new(),
+            calls: Calls::new(),
         };
-        for (allowed, denied) in subjects.iter().filter_map(|subject| self.seen.get(subject)) {
+        let chosen = subjects.iter().filter_map(|subject| self.seen.get(subject));
+        for (allowed, denied, calls) in chosen {
+            for (key, count) in calls {
+                *merged.calls.entry(key.clone()).or_default() += count;
+            }
             for (from, into) in [(allowed, &mut merged.allowed), (denied, &mut merged.denied)] {
                 for (action, resources) in from {
                     let target = into.entry(action.clone()).or_default();
@@ -193,11 +205,17 @@ pub fn document(
     notes: &[(&str, u64)],
 ) -> Value {
     let time = |t: Option<f64>| t.map_or(Value::Null, |t| json!(rfc3339(t)));
-    let uses = |uses: &Uses| -> Vec<Value> {
+    let uses = |behavior: &Behavior, denied: bool| -> Vec<Value> {
+        let uses = if denied {
+            &behavior.denied
+        } else {
+            &behavior.allowed
+        };
         uses.iter()
             .map(|(permission, resources)| {
                 json!({
                     "permission": permission,
+                    "calls": behavior.calls.get(&(permission.clone(), denied)).copied().unwrap_or(0),
                     "resources": resources
                         .iter()
                         .map(|(resource, seen)| json!({
@@ -227,8 +245,8 @@ pub fn document(
                 "events": collector.subjects().get(subject).copied().unwrap_or(0),
                 "first": time(first),
                 "last": time(last),
-                "allowed": uses(&behavior.allowed),
-                "denied": uses(&behavior.denied),
+                "allowed": uses(&behavior, false),
+                "denied": uses(&behavior, true),
             })
         })
         .collect();
@@ -276,16 +294,16 @@ pub fn describe(behavior: &Behavior) -> String {
         }
         _ => {}
     }
-    lines.extend(table(&behavior.allowed));
+    lines.extend(table(&behavior.allowed, &behavior.calls, false));
     if !behavior.denied.is_empty() {
         lines.push(String::new());
         lines.push("Denied (left out of the policy unless --include-denied):".to_string());
-        lines.extend(table(&behavior.denied));
+        lines.extend(table(&behavior.denied, &behavior.calls, true));
     }
     lines.join("\n")
 }
 
-fn table(uses: &Uses) -> Vec<String> {
+fn table(uses: &Uses, calls: &Calls, denied: bool) -> Vec<String> {
     let width = uses.keys().map(String::len).max().unwrap_or(0);
     uses.iter()
         .map(|(action, resources)| {
@@ -293,7 +311,8 @@ fn table(uses: &Uses) -> Vec<String> {
                 .iter()
                 .map(|(resource, seen)| (resource.clone(), seen.count))
                 .collect();
-            let calls = commas(counts.values().sum());
+            let count = calls.get(&(action.clone(), denied)).copied().unwrap_or(0);
+            let calls = commas(count);
             format!("  {action:<width$}  {calls:>7}  {}", top(&counts, 3))
         })
         .collect()
@@ -450,6 +469,20 @@ mod tests {
             ],
         );
         assert!(describe(&azure).starts_with("API calls: 2 actions across 1 service\n"));
+    }
+
+    #[test]
+    fn calls_are_counted_once_however_many_resources_they_touch() {
+        let attach = ApiCall {
+            resources: vec!["volume/v".to_string(), "instance/i".to_string()],
+            ..call("ec2:AttachVolume", "", false)
+        };
+        let seen = behavior(Provider::Aws, [attach.clone(), attach]);
+        let text = describe(&seen);
+        assert!(
+            text.contains("ec2:AttachVolume        2  instance/i (2), volume/v (2)"),
+            "{text}"
+        );
     }
 
     #[test]
