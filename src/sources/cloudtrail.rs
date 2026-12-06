@@ -229,6 +229,14 @@ impl Context {
         }
     }
 
+    fn place(&self) -> Place<'_> {
+        Place {
+            partition: self.partition,
+            region: &self.region,
+            account: &self.account,
+        }
+    }
+
     fn arn(&self, service: &str, resource: &str) -> String {
         format!(
             "arn:{}:{service}:{}:{}:{resource}",
@@ -249,60 +257,110 @@ impl Context {
 
 // -- S3 ----------------------------------------------------------------------
 
-/// S3 is the service where API names and IAM actions disagree most.
+/// S3 is the service where API names and IAM actions disagree most: API
+/// name -> IAM action, sorted by API name. Names not listed are the same.
+const S3_ACTIONS: [(&str, &str); 43] = [
+    ("CompleteMultipartUpload", "PutObject"),
+    ("CopyObject", "PutObject"),
+    ("CreateMultipartUpload", "PutObject"),
+    ("DeleteBucketCors", "PutBucketCORS"),
+    ("DeleteBucketEncryption", "PutEncryptionConfiguration"),
+    ("DeleteBucketLifecycle", "PutLifecycleConfiguration"),
+    ("DeleteBucketReplication", "PutReplicationConfiguration"),
+    ("DeleteBucketTagging", "PutBucketTagging"),
+    ("DeleteObjects", "DeleteObject"),
+    ("DeletePublicAccessBlock", "PutBucketPublicAccessBlock"),
+    (
+        "GetBucketAccelerateConfiguration",
+        "GetAccelerateConfiguration",
+    ),
+    (
+        "GetBucketAnalyticsConfiguration",
+        "GetAnalyticsConfiguration",
+    ),
+    ("GetBucketCors", "GetBucketCORS"),
+    ("GetBucketEncryption", "GetEncryptionConfiguration"),
+    (
+        "GetBucketIntelligentTieringConfiguration",
+        "GetIntelligentTieringConfiguration",
+    ),
+    (
+        "GetBucketInventoryConfiguration",
+        "GetInventoryConfiguration",
+    ),
+    ("GetBucketLifecycle", "GetLifecycleConfiguration"),
+    (
+        "GetBucketLifecycleConfiguration",
+        "GetLifecycleConfiguration",
+    ),
+    ("GetBucketMetricsConfiguration", "GetMetricsConfiguration"),
+    (
+        "GetBucketNotificationConfiguration",
+        "GetBucketNotification",
+    ),
+    ("GetBucketReplication", "GetReplicationConfiguration"),
+    (
+        "GetObjectLockConfiguration",
+        "GetBucketObjectLockConfiguration",
+    ),
+    ("GetPublicAccessBlock", "GetBucketPublicAccessBlock"),
+    ("HeadBucket", "ListBucket"),
+    ("HeadObject", "GetObject"),
+    ("ListBuckets", "ListAllMyBuckets"),
+    ("ListMultipartUploads", "ListBucketMultipartUploads"),
+    ("ListObjectVersions", "ListBucketVersions"),
+    ("ListObjects", "ListBucket"),
+    ("ListObjectsV2", "ListBucket"),
+    ("ListParts", "ListMultipartUploadParts"),
+    (
+        "PutBucketAccelerateConfiguration",
+        "PutAccelerateConfiguration",
+    ),
+    ("PutBucketCors", "PutBucketCORS"),
+    ("PutBucketEncryption", "PutEncryptionConfiguration"),
+    ("PutBucketLifecycle", "PutLifecycleConfiguration"),
+    (
+        "PutBucketLifecycleConfiguration",
+        "PutLifecycleConfiguration",
+    ),
+    (
+        "PutBucketNotificationConfiguration",
+        "PutBucketNotification",
+    ),
+    ("PutBucketReplication", "PutReplicationConfiguration"),
+    (
+        "PutObjectLockConfiguration",
+        "PutBucketObjectLockConfiguration",
+    ),
+    ("PutPublicAccessBlock", "PutBucketPublicAccessBlock"),
+    ("SelectObjectContent", "GetObject"),
+    ("UploadPart", "PutObject"),
+    ("UploadPartCopy", "PutObject"),
+];
+
 fn s3_action(name: &str) -> &str {
-    match name {
-        "ListObjects" | "ListObjectsV2" | "HeadBucket" => "ListBucket",
-        "ListObjectVersions" => "ListBucketVersions",
-        "ListBuckets" => "ListAllMyBuckets",
-        "HeadObject" | "SelectObjectContent" => "GetObject",
-        "DeleteObjects" => "DeleteObject",
-        "CopyObject"
-        | "CreateMultipartUpload"
-        | "UploadPart"
-        | "UploadPartCopy"
-        | "CompleteMultipartUpload" => "PutObject",
-        "ListMultipartUploads" => "ListBucketMultipartUploads",
-        "ListParts" => "ListMultipartUploadParts",
-        "GetBucketCors" => "GetBucketCORS",
-        "PutBucketCors" | "DeleteBucketCors" => "PutBucketCORS",
-        "GetBucketLifecycle" | "GetBucketLifecycleConfiguration" => "GetLifecycleConfiguration",
-        "PutBucketLifecycle" | "PutBucketLifecycleConfiguration" | "DeleteBucketLifecycle" => {
-            "PutLifecycleConfiguration"
-        }
-        "GetBucketEncryption" => "GetEncryptionConfiguration",
-        "PutBucketEncryption" | "DeleteBucketEncryption" => "PutEncryptionConfiguration",
-        "GetBucketReplication" => "GetReplicationConfiguration",
-        "PutBucketReplication" | "DeleteBucketReplication" => "PutReplicationConfiguration",
-        "GetBucketAccelerateConfiguration" => "GetAccelerateConfiguration",
-        "PutBucketAccelerateConfiguration" => "PutAccelerateConfiguration",
-        "GetBucketInventoryConfiguration" => "GetInventoryConfiguration",
-        "GetBucketMetricsConfiguration" => "GetMetricsConfiguration",
-        "GetBucketAnalyticsConfiguration" => "GetAnalyticsConfiguration",
-        "GetBucketIntelligentTieringConfiguration" => "GetIntelligentTieringConfiguration",
-        "GetBucketNotificationConfiguration" => "GetBucketNotification",
-        "PutBucketNotificationConfiguration" => "PutBucketNotification",
-        "GetPublicAccessBlock" => "GetBucketPublicAccessBlock",
-        "PutPublicAccessBlock" | "DeletePublicAccessBlock" => "PutBucketPublicAccessBlock",
-        "GetObjectLockConfiguration" => "GetBucketObjectLockConfiguration",
-        "PutObjectLockConfiguration" => "PutBucketObjectLockConfiguration",
-        "DeleteBucketTagging" => "PutBucketTagging",
-        same => same,
+    match S3_ACTIONS.binary_search_by_key(&name, |(api, _)| api) {
+        Ok(index) => S3_ACTIONS[index].1,
+        Err(_) => name,
     }
 }
 
 /// Reading or deleting a specific object version is a separate permission.
+const S3_VERSIONED: [(&str, &str); 7] = [
+    ("GetObject", "GetObjectVersion"),
+    ("DeleteObject", "DeleteObjectVersion"),
+    ("GetObjectAcl", "GetObjectVersionAcl"),
+    ("PutObjectAcl", "PutObjectVersionAcl"),
+    ("GetObjectTagging", "GetObjectVersionTagging"),
+    ("PutObjectTagging", "PutObjectVersionTagging"),
+    ("DeleteObjectTagging", "DeleteObjectVersionTagging"),
+];
+
 fn s3_versioned(action: &str) -> &str {
-    match action {
-        "GetObject" => "GetObjectVersion",
-        "DeleteObject" => "DeleteObjectVersion",
-        "GetObjectAcl" => "GetObjectVersionAcl",
-        "PutObjectAcl" => "PutObjectVersionAcl",
-        "GetObjectTagging" => "GetObjectVersionTagging",
-        "PutObjectTagging" => "PutObjectVersionTagging",
-        "DeleteObjectTagging" => "DeleteObjectVersionTagging",
-        same => same,
-    }
+    S3_VERSIONED
+        .iter()
+        .find(|(plain, _)| *plain == action)
+        .map_or(action, |(_, versioned)| versioned)
 }
 
 fn s3_calls(
@@ -321,7 +379,7 @@ fn s3_calls(
         text(params, "key"),
         context,
     );
-    call(action.to_string(), vec![resource]);
+    call(action.to_string(), s3_checked(action, resource, context));
 
     if matches!(name, "CopyObject" | "UploadPartCopy") {
         // The copy source is read with the caller's own s3:GetObject, or
@@ -344,8 +402,18 @@ fn s3_calls(
             && !key.is_empty()
         {
             let resource = s3_resource(action, Some(bucket), Some(key), context);
-            call(action.to_string(), vec![resource]);
+            call(action.to_string(), s3_checked(action, resource, context));
         }
+    }
+}
+
+/// An S3 resource as the reference allows `s3:action` to be limited to it.
+fn s3_checked(action: &str, resource: String, context: &Context) -> Vec<String> {
+    let checked = aws_scope::checked("s3", action, vec![resource], &context.place());
+    if checked.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        checked
     }
 }
 
@@ -415,19 +483,18 @@ fn resources(
             found.push(arn.to_string());
         }
     }
+    let place = context.place();
     if found.is_empty() {
         // IAM, EC2 and RDS are scoped from AWS's own reference of what each
         // action can be limited to; the other services by the rules below.
         let identity = record.get("userIdentity").unwrap_or(&Value::Null);
         let caller = text(identity, "arn").filter(|_| text(identity, "type") == Some("IAMUser"));
-        let place = Place {
-            partition: context.partition,
-            region: &context.region,
-            account: &context.account,
-        };
         found = aws_scope::resources(service, action, params, caller, &place)
             .unwrap_or_else(|| derive(service, action, params, context));
     }
+    // Whatever was found, the reference has the last word on what the
+    // action can be limited to.
+    found = aws_scope::checked(service, action, found, &place);
     if let (true, Some(index)) = (service == "dynamodb", text(params, "indexName")) {
         // Querying an index is authorised against the index, which
         // CloudTrail's `resources` list does not mention.
@@ -508,15 +575,26 @@ fn derive(service: &str, action: &str, params: &Value, context: &Context) -> Vec
         "ssm" if action.contains("Document") && !action.contains("Association") => {
             one(context.named("ssm", "document/", text(params, "name")))
         }
-        "kms" => one(text(params, "keyId").and_then(|key| {
-            if key.starts_with("arn:") && key.contains(":key/") {
-                Some(key.to_string())
-            } else if KMS_KEY_ID.is_match(key) {
-                Some(context.arn("kms", &format!("key/{key}")))
-            } else {
-                None // aliases are not a resource KMS authorises against
-            }
-        })),
+        "kms" => {
+            let key = text(params, "keyId")
+                .or(text(params, "targetKeyId"))
+                .and_then(|key| {
+                    if key.starts_with("arn:") && key.contains(":key/") {
+                        Some(key.to_string())
+                    } else if KMS_KEY_ID.is_match(key) {
+                        Some(context.arn("kms", &format!("key/{key}")))
+                    } else {
+                        None // aliases are not a resource KMS authorises against
+                    }
+                });
+            // Making, moving or removing an alias is checked against the
+            // alias and the key it points to, which DeleteAlias does not name.
+            let alias = text(params, "aliasName")
+                .filter(|alias| alias.starts_with("alias/"))
+                .map(|alias| context.arn("kms", alias));
+            let key = key.or_else(|| alias.as_ref().map(|_| context.arn("kms", "key/*")));
+            alias.into_iter().chain(key).collect()
+        }
         "logs" => one(text(params, "logGroupName")
             .map(|group| context.arn("logs", &format!("log-group:{group}:*")))),
         "sts" => one(text(params, "roleArn").map(String::from)),
@@ -529,6 +607,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::sources::aws_reference;
 
     fn event(source: &str, name: &str, params: Value) -> Value {
         json!({
@@ -922,5 +1001,192 @@ mod tests {
         let lines = format!("{inner}\nnot json\n{}\n", json!({ "detail": inner }));
         let (found, notes) = parse_text(&lines);
         assert_eq!((found.len(), notes.len()), (2, 1));
+    }
+
+    // -- held to AWS's reference -------------------------------------------
+
+    fn reference(service: &str) -> &'static aws_reference::Service {
+        aws_reference::service(service).unwrap_or_else(|| panic!("no reference for {service}"))
+    }
+
+    fn types(service: &str, action: &str) -> Option<&'static [&'static str]> {
+        let found = reference(service)
+            .actions
+            .iter()
+            .find(|(name, _)| *name == action);
+        found.map(|(_, types)| *types)
+    }
+
+    #[test]
+    fn every_action_named_here_is_one_aws_knows() {
+        assert!(S3_ACTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let mut named: Vec<String> = Vec::new();
+        named.extend(S3_ACTIONS.iter().map(|(_, action)| format!("s3:{action}")));
+        for (plain, versioned) in S3_VERSIONED {
+            named.push(format!("s3:{plain}"));
+            named.push(format!("s3:{versioned}"));
+        }
+        named.push("lambda:InvokeFunction".to_string());
+        for limit in LIMITS {
+            for permission in limit.permissions.unwrap_or_default() {
+                if !permission.contains('*') {
+                    named.push(permission.to_string());
+                }
+            }
+        }
+        let unknown: Vec<&String> = named
+            .iter()
+            .filter(|name| {
+                let (service, action) = name.split_once(':').unwrap();
+                types(service, action).is_none()
+            })
+            .collect();
+        assert!(unknown.is_empty(), "not in AWS's reference: {unknown:?}");
+    }
+
+    #[test]
+    fn every_hand_written_rule_builds_arns_of_a_type_aws_lists() {
+        let context = Context {
+            partition: "aws",
+            region: "eu-west-1".to_string(),
+            account: "111122223333".to_string(),
+        };
+        let key = "1234abcd-12ab-34cd-56ef-1234567890ab";
+        // One call for each rule in `derive`, and for each shape of ARN it builds.
+        let samples = [
+            ("dynamodb", "GetItem", json!({"tableName": "orders"})),
+            (
+                "sns",
+                "Publish",
+                json!({"topicArn": "arn:aws:sns:eu-west-1:111122223333:t"}),
+            ),
+            ("lambda", "InvokeFunction", json!({"functionName": "f"})),
+            ("lambda", "GetFunction", json!({"functionName": "f:prod"})),
+            (
+                "sqs",
+                "SendMessage",
+                json!({"queueUrl": "https://sqs.eu-west-1.amazonaws.com/111122223333/q"}),
+            ),
+            (
+                "secretsmanager",
+                "GetSecretValue",
+                json!({"secretId": "db"}),
+            ),
+            ("ssm", "GetParameter", json!({"name": "/app/db"})),
+            ("ssm", "GetParameters", json!({"names": ["/app/a", "b"]})),
+            ("ssm", "GetParametersByPath", json!({"path": "/app/"})),
+            ("ssm", "GetDocument", json!({"name": "AWS-RunShellScript"})),
+            ("kms", "Decrypt", json!({"keyId": key})),
+            (
+                "kms",
+                "CreateAlias",
+                json!({"aliasName": "alias/app", "targetKeyId": key}),
+            ),
+            ("kms", "DeleteAlias", json!({"aliasName": "alias/app"})),
+            ("logs", "CreateLogGroup", json!({"logGroupName": "app"})),
+            ("logs", "PutLogEvents", json!({"logGroupName": "app"})),
+            (
+                "sts",
+                "AssumeRole",
+                json!({"roleArn": "arn:aws:iam::111122223333:role/r"}),
+            ),
+        ];
+        for (service, action, params) in samples {
+            let what = format!("{service}:{action}");
+            let types = types(service, action).unwrap_or_else(|| panic!("{what} is unknown"));
+            assert!(!types.is_empty(), "{what} takes no resource");
+            let built = derive(service, action, &params, &context);
+            assert!(!built.is_empty(), "{what} built nothing");
+            for arn in built {
+                assert!(
+                    aws_scope::fits(reference(service), types, &arn),
+                    "{what}: {arn} is none of {types:?}"
+                );
+            }
+        }
+        // S3 builds its own ARNs: a bucket's and an object's.
+        for (action, params) in [
+            ("ListBucket", json!({"bucketName": "b"})),
+            ("GetObject", json!({"bucketName": "b", "key": "k"})),
+        ] {
+            let arn = s3_resource(
+                action,
+                text(&params, "bucketName"),
+                text(&params, "key"),
+                &context,
+            );
+            let types = types("s3", action).unwrap();
+            assert!(
+                aws_scope::fits(reference("s3"), types, &arn),
+                "s3:{action}: {arn}"
+            );
+        }
+    }
+
+    #[test]
+    fn grants_on_what_an_action_cannot_be_limited_to_are_widened() {
+        let found = calls(json!([
+            // Both filter by a table or function, but are granted on `*` only.
+            event(
+                "dynamodb.amazonaws.com",
+                "ListBackups",
+                json!({"tableName": "orders"})
+            ),
+            event(
+                "lambda.amazonaws.com",
+                "CreateEventSourceMapping20150331",
+                json!({"functionName": "f", "eventSourceArn": "arn:aws:sqs:eu-west-1:111122223333:q"})
+            ),
+            event(
+                "dynamodb.amazonaws.com",
+                "GetItem",
+                json!({"tableName": "orders"})
+            ),
+        ]));
+        assert_eq!(
+            found,
+            [
+                expect("dynamodb:ListBackups", &["*"]),
+                expect("lambda:CreateEventSourceMapping", &["*"]),
+                expect(
+                    "dynamodb:GetItem",
+                    &["arn:aws:dynamodb:eu-west-1:111122223333:table/orders"]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn kms_aliases_are_granted_with_their_key() {
+        let key = "1234abcd-12ab-34cd-56ef-1234567890ab";
+        let arn = |resource: &str| format!("arn:aws:kms:eu-west-1:111122223333:{resource}");
+        let found = calls(json!([
+            event(
+                "kms.amazonaws.com",
+                "CreateAlias",
+                json!({"aliasName": "alias/app", "targetKeyId": key})
+            ),
+            event(
+                "kms.amazonaws.com",
+                "DeleteAlias",
+                json!({"aliasName": "alias/app"})
+            ),
+            event(
+                "kms.amazonaws.com",
+                "Encrypt",
+                json!({"keyId": "alias/app"})
+            ),
+        ]));
+        assert_eq!(
+            found,
+            [
+                expect(
+                    "kms:CreateAlias",
+                    &[&arn("alias/app"), &arn(&format!("key/{key}"))]
+                ),
+                expect("kms:DeleteAlias", &[&arn("alias/app"), &arn("key/*")]),
+                expect("kms:Encrypt", &["*"]),
+            ]
+        );
     }
 }
