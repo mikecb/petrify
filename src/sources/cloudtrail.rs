@@ -60,11 +60,9 @@ pub fn parse(
     notes: &mut Notes,
     emit: &mut dyn FnMut(ApiCall),
 ) -> io::Result<()> {
-    let documents = json_documents(reader, notes)?;
-    for document in &documents {
-        unwrap(document, notes, emit);
-    }
-    Ok(())
+    json_documents(reader, notes, &mut |document, notes| {
+        unwrap(document, notes, emit)
+    })
 }
 
 fn unwrap(document: &Value, notes: &mut Notes, emit: &mut dyn FnMut(ApiCall)) {
@@ -326,15 +324,27 @@ fn s3_calls(
     call(action.to_string(), vec![resource]);
 
     if matches!(name, "CopyObject" | "UploadPartCopy") {
-        // The copy source is read with the caller's own s3:GetObject.
-        let source = percent_decode(text(params, "x-amz-copy-source").unwrap_or(""));
-        let source = source.trim_start_matches('/');
-        if let Some((bucket, key)) = source.split_once('/') {
-            let key = key.split('?').next().filter(|key| !key.is_empty());
-            if !bucket.is_empty() && key.is_some() {
-                let resource = s3_resource("GetObject", Some(bucket), key, context);
-                call("GetObject".to_string(), vec![resource]);
-            }
+        // The copy source is read with the caller's own s3:GetObject, or
+        // s3:GetObjectVersion when it names a version. It is URL-encoded, so
+        // the query is split off before decoding: a key may hold a `%3F`.
+        let source = text(params, "x-amz-copy-source").unwrap_or("");
+        let (path, query) = source.split_once('?').unwrap_or((source, ""));
+        let versioned = query.split('&').any(|pair| {
+            pair.strip_prefix("versionId=")
+                .is_some_and(|id| !id.is_empty())
+        });
+        let action = if versioned {
+            "GetObjectVersion"
+        } else {
+            "GetObject"
+        };
+        let path = percent_decode(path);
+        if let Some((bucket, key)) = path.trim_start_matches('/').split_once('/')
+            && !bucket.is_empty()
+            && !key.is_empty()
+        {
+            let resource = s3_resource(action, Some(bucket), Some(key), context);
+            call(action.to_string(), vec![resource]);
         }
     }
 }
@@ -612,7 +622,34 @@ mod tests {
             [
                 expect("s3:GetObjectVersion", &["arn:aws:s3:::b/k"]),
                 expect("s3:PutObject", &["arn:aws:s3:::dst/k"]),
-                expect("s3:GetObject", &["arn:aws:s3:::src/a b.txt"]),
+                expect("s3:GetObjectVersion", &["arn:aws:s3:::src/a b.txt"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_copy_source_without_a_version_is_read_with_get_object() {
+        let copy = |source: &str| {
+            event(
+                "s3.amazonaws.com",
+                "CopyObject",
+                json!({"bucketName": "dst", "key": "k", "x-amz-copy-source": source}),
+            )
+        };
+        let found = calls(json!([
+            copy("src/plain.txt"),
+            copy("/src/what%3F.txt"),
+            copy("src/k?versionId="),
+            copy("src/k?partNumber=1&versionId=7"),
+        ]));
+        let reads: Vec<_> = found.into_iter().skip(1).step_by(2).collect();
+        assert_eq!(
+            reads,
+            [
+                expect("s3:GetObject", &["arn:aws:s3:::src/plain.txt"]),
+                expect("s3:GetObject", &["arn:aws:s3:::src/what?.txt"]),
+                expect("s3:GetObject", &["arn:aws:s3:::src/k"]),
+                expect("s3:GetObjectVersion", &["arn:aws:s3:::src/k"]),
             ]
         );
     }

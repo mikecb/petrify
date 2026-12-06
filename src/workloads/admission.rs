@@ -198,7 +198,11 @@ fn strings<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
 /// Every container's image must be one of the observed repositories, at any
 /// tag or digest, or sit under one of the paths they were summarised into.
 fn images(behavior: &Behavior, max_images: usize, notes: &mut Vec<String>) -> Value {
-    let observed: BTreeSet<String> = behavior.images.keys().cloned().collect();
+    let observed: BTreeSet<String> = behavior
+        .images
+        .keys()
+        .map(|image| familiar(image).to_string())
+        .collect();
     let (prefixes, exact): (Vec<String>, Vec<String>) = generalize(&observed, max_images)
         .into_iter()
         .partition(|image| image.ends_with("/*"));
@@ -206,12 +210,15 @@ fn images(behavior: &Behavior, max_images: usize, notes: &mut Vec<String>) -> Va
         .iter()
         .map(|prefix| prefix.trim_end_matches('*').to_string())
         .collect();
+    let report = prefixes.join(", ");
+    let prefixes: Vec<String> = prefixes.iter().flat_map(|p| spellings(p)).collect();
+    let exact: Vec<String> = exact.iter().flat_map(|image| spellings(image)).collect();
 
     if !prefixes.is_empty() {
         notes.push(format!(
             "{} image repositories exceed --max-images {max_images}: any image under {} is allowed",
             observed.len(),
-            prefixes.join(", "),
+            report,
         ));
     }
 
@@ -232,6 +239,44 @@ fn images(behavior: &Behavior, max_images: usize, notes: &mut Vec<String>) -> Va
         each_container(&allowed.join(" || ")),
         "image was not observed",
     )
+}
+
+/// The registry an image reference names when it names none, as written
+/// now and formerly.
+const DOCKER_HUB: [&str; 2] = ["docker.io/", "index.docker.io/"];
+
+/// An image repository as `docker` writes it, without Docker Hub's registry
+/// or its `library/` namespace: `docker.io/library/nginx`, `library/nginx`
+/// and `nginx` are one repository, and pods may name it any of those ways.
+fn familiar(repository: &str) -> &str {
+    let path = DOCKER_HUB
+        .iter()
+        .find_map(|hub| repository.strip_prefix(hub))
+        .unwrap_or(repository);
+    match path.strip_prefix("library/") {
+        Some(name) if !name.contains('/') => name,
+        _ => path,
+    }
+}
+
+/// Every way a pod can name a repository in its [`familiar`] form, or
+/// (ending in `/`) a path of repositories. The first part of a reference is
+/// a registry if it has a `.` or `:` or is `localhost`; otherwise the
+/// reference is to Docker Hub.
+fn spellings(familiar: &str) -> Vec<String> {
+    let first = familiar.split_once('/').map(|(first, _)| first);
+    if first.is_some_and(|first| first.contains(['.', ':']) || first == "localhost") {
+        return vec![familiar.to_string()];
+    }
+    let mut paths = vec![familiar.to_string()];
+    if first.is_none() {
+        paths.push(format!("library/{familiar}"));
+    }
+    let mut out = paths.clone();
+    for hub in DOCKER_HUB {
+        out.extend(paths.iter().map(|path| format!("{hub}{path}")));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -388,8 +433,55 @@ mod tests {
             ]
         );
         let image = expressions(&document)[0];
-        assert!(image.contains("[\"busybox\"].exists(r, c.image == r"));
+        assert!(image.contains(
+            "[\"busybox\",\"library/busybox\",\"docker.io/busybox\",\"docker.io/library/busybox\",\
+             \"index.docker.io/busybox\",\"index.docker.io/library/busybox\"].exists(r, c.image == r"
+        ));
         assert!(image.contains(" || [\"ghcr.io/shop/\"].exists(p, c.image.startsWith(p))"));
+    }
+
+    #[test]
+    fn docker_hub_images_are_one_repository_however_they_are_written() {
+        for image in [
+            "nginx",
+            "library/nginx",
+            "docker.io/nginx",
+            "docker.io/library/nginx",
+            "index.docker.io/library/nginx",
+        ] {
+            assert_eq!(familiar(image), "nginx", "{image}");
+        }
+        assert_eq!(familiar("docker.io/bitnami/redis"), "bitnami/redis");
+        assert_eq!(familiar("ghcr.io/library/app"), "ghcr.io/library/app");
+        assert_eq!(familiar("localhost:5000/app"), "localhost:5000/app");
+
+        assert_eq!(
+            spellings("registry.example.com/shop/api"),
+            ["registry.example.com/shop/api"]
+        );
+        assert_eq!(spellings("localhost/app"), ["localhost/app"]);
+        assert_eq!(
+            spellings("bitnami/redis"),
+            [
+                "bitnami/redis",
+                "docker.io/bitnami/redis",
+                "index.docker.io/bitnami/redis"
+            ]
+        );
+        assert_eq!(
+            spellings("shop/"),
+            ["shop/", "docker.io/shop/", "index.docker.io/shop/"]
+        );
+        let nginx = spellings("nginx");
+        assert_eq!(nginx.len(), 6);
+        assert!(nginx.contains(&"docker.io/library/nginx".to_string()));
+
+        // Seen two ways, counted once, and allowed every way.
+        let seen = behavior([workload("Pod", &["nginx", "docker.io/library/nginx"])]);
+        let (document, _) = policy(&seen, &[], 20).unwrap();
+        let image = expressions(&document)[0];
+        assert_eq!(image.matches("\"docker.io/library/nginx\"").count(), 3);
+        assert_eq!(image.matches("\"nginx\"").count(), 3);
     }
 
     #[test]

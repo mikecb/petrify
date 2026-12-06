@@ -25,6 +25,7 @@ use std::io::{self, BufRead};
 use serde_json::Value;
 
 use crate::events::{Limit, Notes, Provider};
+use crate::inputs::for_each_line;
 
 /// The behaviour model a format's events feed, and so the policies it can
 /// lead to.
@@ -136,26 +137,51 @@ impl Format {
     }
 }
 
-/// The JSON documents in a log: the whole text if it is one document, else
-/// one per line (JSON Lines, as log sinks and exports to storage write).
+/// Calls `each` on the JSON documents in a log: the whole text if it is one
+/// document, else one per line (JSON Lines, as log sinks and exports to
+/// storage write).
+///
+/// JSON Lines are read one line at a time, so a log of any length is never
+/// held in memory whole. A document spread over several lines (pretty-printed,
+/// or an S3 delivery file) has to be read whole to be parsed.
 pub(crate) fn json_documents(
     reader: &mut dyn BufRead,
     notes: &mut Notes,
-) -> io::Result<Vec<Value>> {
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    if let Ok(document) = serde_json::from_str::<Value>(&text) {
-        return Ok(vec![document]);
-    }
-    let mut documents = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        match serde_json::from_str::<Value>(line) {
-            Ok(document) => documents.push(document),
-            Err(_) => notes.add("skipped a line that is not valid JSON"),
+    each: &mut dyn FnMut(&Value, &mut Notes),
+) -> io::Result<()> {
+    let mut first = Vec::new();
+    loop {
+        first.clear();
+        if reader.read_until(b'\n', &mut first)? == 0 {
+            return Ok(());
+        }
+        if !first.trim_ascii().is_empty() {
+            break;
         }
     }
-    Ok(documents)
+    // A first line that is a whole document starts JSON Lines.
+    if let Ok(document) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&first)) {
+        each(&document, notes);
+        return for_each_line(reader, |line| json_line(line, notes, each));
+    }
+    let mut bytes = first;
+    reader.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    match serde_json::from_str::<Value>(&text) {
+        Ok(document) => each(&document, notes),
+        Err(_) => text.lines().for_each(|line| json_line(line, notes, each)),
+    }
+    Ok(())
+}
+
+fn json_line(line: &str, notes: &mut Notes, each: &mut dyn FnMut(&Value, &mut Notes)) {
+    if line.trim().is_empty() {
+        return;
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(document) => each(&document, notes),
+        Err(_) => notes.add("skipped a line that is not valid JSON"),
+    }
 }
 
 /// A non-empty string field of a JSON object.
@@ -168,8 +194,13 @@ pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Seconds since the epoch, from a number or `YYYY-MM-DD HH:MM:SS[.fff]`
 /// (with a space or `T`), in UTC unless it ends in an offset (`+02:00`,
-/// `-0500`). A trailing `Z` or ` UTC` is UTC.
+/// `-0500`). A trailing `Z` or ` UTC` is UTC. Never `NaN` or infinite, which
+/// Rust's float parsing would accept as `"NaN"` or `"inf"`.
 pub(crate) fn timestamp(text: &str) -> Option<f64> {
+    calendar_or_number(text).filter(|seconds| seconds.is_finite())
+}
+
+fn calendar_or_number(text: &str) -> Option<f64> {
     if let Ok(number) = text.parse::<f64>() {
         return Some(number);
     }
@@ -300,15 +331,45 @@ mod tests {
         assert_eq!(Format::detect(lookup), Some(Format::Cloudtrail));
     }
 
+    fn read(text: &str) -> (usize, usize) {
+        let (mut documents, mut notes) = (0, Notes::default());
+        json_documents(&mut text.as_bytes(), &mut notes, &mut |_, _| documents += 1).unwrap();
+        (documents, notes.len())
+    }
+
     #[test]
     fn json_documents_reads_one_document_or_one_per_line() {
-        let read = |text: &str| {
-            let mut notes = Notes::default();
-            let documents = json_documents(&mut text.as_bytes(), &mut notes).unwrap();
-            (documents.len(), notes.len())
-        };
         assert_eq!(read("[{\"a\": 1},\n {\"a\": 2}]"), (1, 0));
         assert_eq!(read("{\"a\": 1}\n{\"a\": 2}\n\nnot json\n"), (2, 1));
+        assert_eq!(
+            read("\n\n{\n  \"Records\": [\n    {\"a\": 1}\n  ]\n}\n"),
+            (1, 0)
+        );
+        assert_eq!(read("not json\n{\"a\": 1}\r\n{\"a\": 2}\r\n"), (2, 1));
+        assert_eq!(read("  \n"), (0, 0));
+        assert_eq!(read(""), (0, 0));
+    }
+
+    #[test]
+    fn json_lines_are_handed_over_before_the_log_is_read_to_the_end() {
+        // A log that fails partway: what came before it was already seen.
+        struct Broken(&'static [u8]);
+        impl io::Read for Broken {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::Error::other("disk on fire"));
+                }
+                let n = self.0.len().min(out.len());
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut reader = io::BufReader::new(Broken(b"{\"a\": 1}\n{\"a\": 2}\n"));
+        let (mut seen, mut notes) = (0, Notes::default());
+        let result = json_documents(&mut reader, &mut notes, &mut |_, _| seen += 1);
+        assert!(result.is_err());
+        assert_eq!(seen, 2);
     }
 
     #[test]
@@ -319,6 +380,21 @@ mod tests {
         assert!(timestamp("2019-06-14T03:45:37.186193305Z") < timestamp("2019-06-14T03:45:37.3Z"));
         assert!(timestamp("2024-02-29 00:00:00") < timestamp("2024-03-01 00:00:00"));
         assert_eq!(timestamp("yesterday"), None);
+    }
+
+    #[test]
+    fn timestamps_are_never_nan_or_infinite() {
+        for text in [
+            "NaN",
+            "nan",
+            "inf",
+            "-infinity",
+            "1e999",
+            "2026-11-01T12:00:NaN",
+        ] {
+            assert_eq!(timestamp(text), None, "{text}");
+        }
+        assert_eq!(timestamp("1793534400.5"), Some(1_793_534_400.5));
     }
 
     #[test]

@@ -31,10 +31,9 @@ pub fn parse(
     notes: &mut Notes,
     emit: &mut dyn FnMut(Flow),
 ) -> io::Result<()> {
-    for document in &json_documents(reader, notes)? {
-        walk(document, None, notes, emit);
-    }
-    Ok(())
+    json_documents(reader, notes, &mut |document, notes| {
+        walk(document, None, notes, emit)
+    })
 }
 
 /// Find every `flowTuples` list, wherever the format version nests it,

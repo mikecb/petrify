@@ -24,7 +24,11 @@ use crate::text::{commas, plural, ranked, top};
 
 pub const SUBJECT: &str = "interface";
 
-/// Start of the Linux default ephemeral port range.
+/// Start of the Linux default ephemeral port range. The IANA range that
+/// Windows, macOS and FreeBSD use (49152 up) lies inside it, and Kubernetes
+/// NodePorts (30000-32767) lie below it, so all of those are told apart from
+/// a client too. Starting at 49152 instead would leave Linux clients on
+/// 32768-49151 looking like registered services.
 const EPHEMERAL: u16 = 32768;
 const REJECTED_ROWS: usize = 10;
 

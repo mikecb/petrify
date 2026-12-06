@@ -515,7 +515,7 @@ impl Collector {
                 let behavior = c.behavior(subjects, &options.common.local)?;
                 Ok(match policy {
                     Policy::GcpFirewall => network::gcp::policy(&behavior, options.max_peers),
-                    Policy::AzureNsg => network::azure::policy(&behavior, options.max_peers),
+                    Policy::AzureNsg => network::azure::policy(&behavior, options.max_peers)?,
                     _ => network::aws::policy(&behavior, options.max_peers),
                 })
             }
