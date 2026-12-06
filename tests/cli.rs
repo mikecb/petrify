@@ -744,7 +744,9 @@ fn kubernetes_audit_log_becomes_an_admission_policy() {
     assert_eq!(validations.len(), 8);
     let images = validations[0]["expression"].as_str().unwrap();
     assert!(images.contains(
-        "[\"busybox\",\"registry.example.com/shop/orders-api\",\
+        "[\"busybox\",\"library/busybox\",\"docker.io/busybox\",\"docker.io/library/busybox\",\
+         \"index.docker.io/busybox\",\"index.docker.io/library/busybox\",\
+         \"registry.example.com/shop/orders-api\",\
          \"registry.example.com/shop/orders-migrate\",\"registry.example.com/shop/report\"]"
     ));
     assert!(

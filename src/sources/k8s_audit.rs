@@ -37,10 +37,9 @@ pub fn parse(
     notes: &mut Notes,
     emit: &mut dyn FnMut(Workload),
 ) -> io::Result<()> {
-    for document in &json_documents(reader, notes)? {
-        events(document, &mut |found| event(found, notes, emit));
-    }
-    Ok(())
+    json_documents(reader, notes, &mut |document, notes| {
+        events(document, &mut |found| event(found, notes, emit))
+    })
 }
 
 /// Every request in the log as the RBAC permission it exercised.
@@ -66,10 +65,9 @@ pub fn parse_requests(
     // A watch is logged when it starts and again when it ends, possibly
     // hours later and outside the log; count it once, at whichever is seen.
     let mut started: HashSet<String> = HashSet::new();
-    for document in &json_documents(reader, notes)? {
-        events(document, &mut |found| request(found, &mut started, emit));
-    }
-    Ok(())
+    json_documents(reader, notes, &mut |document, _| {
+        events(document, &mut |found| request(found, &mut started, emit))
+    })
 }
 
 fn events(document: &Value, each: &mut dyn FnMut(&Value)) {
@@ -88,7 +86,9 @@ fn request(event: &Value, started: &mut HashSet<String>, emit: &mut dyn FnMut(Ap
         Some("ResponseStarted") => {
             started.insert(id.to_string());
         }
-        Some("ResponseComplete") | None if !started.contains(id) => {}
+        // Counted when it started; nothing more will be logged of it.
+        Some("ResponseComplete") | None if started.remove(id) => return,
+        Some("ResponseComplete") | None => {}
         _ => return,
     }
     // Authorisation is decided for the impersonated user, when there is one.
@@ -567,5 +567,19 @@ mod tests {
                 ("orders-api", "core/pods:watch", false),
             ]
         );
+    }
+
+    #[test]
+    fn a_finished_watch_is_forgotten() {
+        let pods = || json!({"resource": "pods", "namespace": "orders"});
+        let mut started = request("7", "watch", pods());
+        started["stage"] = json!("ResponseStarted");
+        let ended = request("7", "watch", pods());
+        let (mut open, mut calls) = (HashSet::new(), 0);
+        super::request(&started, &mut open, &mut |_| calls += 1);
+        assert_eq!(open.len(), 1);
+        super::request(&ended, &mut open, &mut |_| calls += 1);
+        assert!(open.is_empty());
+        assert_eq!(calls, 1);
     }
 }

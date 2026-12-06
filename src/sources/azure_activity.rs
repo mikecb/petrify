@@ -66,10 +66,7 @@ pub fn parse(
     notes: &mut Notes,
     emit: &mut dyn FnMut(ApiCall),
 ) -> io::Result<()> {
-    for document in &json_documents(reader, notes)? {
-        records(document, emit);
-    }
-    Ok(())
+    json_documents(reader, notes, &mut |document, _| records(document, emit))
 }
 
 fn records(document: &Value, emit: &mut dyn FnMut(ApiCall)) {

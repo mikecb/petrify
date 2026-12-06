@@ -31,10 +31,9 @@ pub fn parse(
     notes: &mut Notes,
     emit: &mut dyn FnMut(Flow),
 ) -> io::Result<()> {
-    for document in &json_documents(reader, notes)? {
-        entries(document, notes, emit);
-    }
-    Ok(())
+    json_documents(reader, notes, &mut |document, notes| {
+        entries(document, notes, emit)
+    })
 }
 
 fn entries(document: &Value, notes: &mut Notes, emit: &mut dyn FnMut(Flow)) {
