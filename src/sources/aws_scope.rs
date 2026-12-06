@@ -1,5 +1,10 @@
-//! Scoping an AWS call to the resources its request named, for the services
-//! covered by the generated [`aws_reference`](super::aws_reference).
+//! Scoping an AWS call to the resources its request named, from the generated
+//! [`aws_reference`](super::aws_reference).
+//!
+//! For the services in [`SCOPED`], [`resources`] works out the grant from
+//! the reference alone. The other services have hand-written rules in
+//! `cloudtrail.rs` that know their request parameters, and [`checked`] holds
+//! what those rules find to the reference.
 //!
 //! An IAM action can only be limited to the resource types it supports, and
 //! a call can involve several of them: attaching a volume needs both the
@@ -18,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::aws_reference::{self, MANY, Service};
+use super::aws_reference::{self, MANY, SCOPED, Service};
 use super::text;
 
 /// Where a call was made, for filling in ARNs.
@@ -101,6 +106,9 @@ pub(crate) fn resources(
     caller: Option<&str>,
     place: &Place,
 ) -> Option<Vec<String>> {
+    if !SCOPED.contains(&service) {
+        return None;
+    }
     let reference = aws_reference::service(service)?;
     let types = lookup(reference.actions, action)?;
     if types.is_empty() || types == MANY {
@@ -138,6 +146,144 @@ pub(crate) fn resources(
         }
     }
     Some(out)
+}
+
+/// The resources found for one call of `service:action`, by a hand-written
+/// rule or in CloudTrail's own list, held to what the reference says the
+/// action can be limited to:
+///
+/// - an action that cannot be limited to any resource is granted on `*`
+///   (returned as nothing), since a grant on a named resource never matches;
+/// - an ARN of a type the action cannot be limited to is context, not a
+///   target, and is left out; if that leaves nothing, the grant is every
+///   resource of the types the action can be limited to.
+///
+/// An action the reference does not know, or that takes too many types to
+/// list, keeps what was found. Types the request did not name are not added:
+/// the reference does not say which are required, and a table `Query`
+/// limited to the table must not be widened to every index.
+pub(crate) fn checked(
+    service: &str,
+    action: &str,
+    found: Vec<String>,
+    place: &Place,
+) -> Vec<String> {
+    let Some(reference) = aws_reference::service(service) else {
+        return found;
+    };
+    let Some(types) = lookup(reference.actions, action) else {
+        return found;
+    };
+    if types == MANY || found.iter().any(|arn| arn == "*") {
+        return found;
+    }
+    if types.is_empty() {
+        return Vec::new();
+    }
+    if found.is_empty() {
+        return found;
+    }
+    let kept: Vec<String> = found
+        .into_iter()
+        .filter(|arn| fits(reference, types, arn))
+        .collect();
+    if !kept.is_empty() {
+        return kept;
+    }
+    types
+        .iter()
+        .filter_map(|kind| lookup(reference.arns, kind))
+        .map(|format| any(format, place))
+        .collect()
+}
+
+/// Whether `arn`, which may be a pattern (`log-group:app:*`), can name a
+/// resource of one of `types`. Lenient about the resource's own name, the
+/// last placeholder of a format, which may hold `:` (`function:f:prod`,
+/// `log-group:app:*`), so that only an ARN of plainly another kind (a table
+/// where a backup is meant, an alias where a key is) is left out.
+pub(crate) fn fits(reference: &Service, types: &[&str], arn: &str) -> bool {
+    types
+        .iter()
+        .filter_map(|kind| lookup(reference.arns, kind))
+        .any(|format| overlaps(format, arn))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Token {
+    Char(char),
+    /// A placeholder (`${Region}`) in a format, but the last: any run of
+    /// characters but `:`, maybe none.
+    Field,
+    /// The last placeholder in a format, or `*` in an ARN: any run of
+    /// characters, maybe none.
+    Any,
+    /// `?` in an ARN: any one character.
+    One,
+}
+
+fn tokens(text: &str, placeholders: bool) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if placeholders && let Some(end) = rest.strip_prefix("${").and_then(|r| r.find('}')) {
+            out.push(Token::Field);
+            rest = &rest[end + 3..];
+            continue;
+        }
+        out.push(match c {
+            '*' if !placeholders => Token::Any,
+            '?' if !placeholders => Token::One,
+            c => Token::Char(c),
+        });
+        rest = &rest[c.len_utf8()..];
+    }
+    if let Some(last) = out.iter_mut().rev().find(|token| **token == Token::Field) {
+        *last = Token::Any;
+    }
+    out
+}
+
+/// Whether some ARN matches both an ARN format and `arn`, which may hold
+/// `*` and `?`. A search over pairs of positions in the two.
+fn overlaps(format: &str, arn: &str) -> bool {
+    let (f, a) = (tokens(format, true), tokens(arn, false));
+    let mut seen = vec![vec![false; a.len() + 1]; f.len() + 1];
+    let mut stack = vec![(0, 0)];
+    while let Some((i, j)) = stack.pop() {
+        if std::mem::replace(&mut seen[i][j], true) {
+            continue;
+        }
+        if i == f.len() && j == a.len() {
+            return true;
+        }
+        let (fi, aj) = (f.get(i).copied(), a.get(j).copied());
+        let runs = |token: Token| matches!(token, Token::Field | Token::Any);
+        // A run on either side may stand for nothing more.
+        if fi.is_some_and(runs) {
+            stack.push((i + 1, j));
+        }
+        if aj == Some(Token::Any) {
+            stack.push((i, j + 1));
+        }
+        // Or both take the same next character; a run stays put.
+        let (Some(fi), Some(aj)) = (fi, aj) else {
+            continue;
+        };
+        let agree = match (fi, aj) {
+            (Token::Char(x), Token::Char(y)) => x == y,
+            (Token::Field, Token::Char(y)) => y != ':',
+            _ => true,
+        };
+        let next = (
+            i + usize::from(!runs(fi)),
+            j + usize::from(aj != Token::Any),
+        );
+        if agree && next != (i, j) {
+            stack.push(next);
+        }
+    }
+    false
 }
 
 fn lookup<T: Copy>(table: &[(&str, T)], key: &str) -> Option<T> {
@@ -286,6 +432,89 @@ mod tests {
         region: "eu-west-1",
         account: "111122223333",
     };
+
+    fn check(service: &str, action: &str, found: &[&str]) -> Vec<String> {
+        let found = found.iter().map(|arn| arn.to_string()).collect();
+        checked(service, action, found, &PLACE)
+    }
+
+    #[test]
+    fn arn_patterns_overlap_formats() {
+        let group = "arn:${Partition}:logs:${Region}:${Account}:log-group:${LogGroupName}";
+        let stream = "arn:${Partition}:logs:${Region}:${Account}:log-group:${LogGroupName}:log-stream:${LogStreamName}";
+        let mine = "arn:aws:logs:eu-west-1:111122223333:log-group:app:*";
+        assert!(overlaps(group, mine));
+        assert!(overlaps(stream, mine));
+        assert!(overlaps(group, "arn:aws:logs:*:*:log-group:app"));
+        assert!(!overlaps(
+            group,
+            "arn:aws:logs:eu-west-1:111122223333:destination:d"
+        ));
+        // The account is one field: it cannot swallow a misspelt type.
+        assert!(!overlaps(
+            group,
+            "arn:aws:logs:eu-west-1:111122223333:loggroup:app:*"
+        ));
+        let function = "arn:${Partition}:lambda:${Region}:${Account}:function:${FunctionName}";
+        assert!(overlaps(
+            function,
+            "arn:aws:lambda:eu-west-1:1:function:f:prod"
+        ));
+        let secret = "arn:${Partition}:secretsmanager:${Region}:${Account}:secret:${SecretId}";
+        assert!(overlaps(
+            secret,
+            "arn:aws:secretsmanager:eu-west-1:1:secret:db-??????"
+        ));
+        let backup = "arn:${Partition}:dynamodb:${Region}:${Account}:table/${TableName}/backup/${BackupName}";
+        assert!(!overlaps(backup, "arn:aws:dynamodb:eu-west-1:1:table/t"));
+        assert!(overlaps(backup, "arn:aws:dynamodb:eu-west-1:1:table/t/*"));
+        assert!(overlaps("a${X}b", "a?")); // "ab"
+        assert!(!overlaps("a${X}bc", "a?"));
+        assert!(overlaps("a${X}b", "a?b"));
+        assert!(overlaps("", ""));
+        assert!(!overlaps("a", ""));
+    }
+
+    #[test]
+    fn an_action_on_no_resource_is_granted_on_everything() {
+        // ListBackups takes a table name to filter by, but is not checked
+        // against the table; a grant on it would never match.
+        let table = "arn:aws:dynamodb:eu-west-1:111122223333:table/orders";
+        assert!(check("dynamodb", "ListBackups", &[table]).is_empty());
+        assert_eq!(check("dynamodb", "GetItem", &[table]), [table]);
+        assert_eq!(check("dynamodb", "GetItem", &["*"]), ["*"]);
+        assert!(check("dynamodb", "GetItem", &[]).is_empty());
+    }
+
+    #[test]
+    fn an_arn_of_another_type_is_left_out() {
+        let key = "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab";
+        let alias = "arn:aws:kms:eu-west-1:111122223333:alias/app";
+        assert_eq!(check("kms", "Decrypt", &[alias, key]), [key]);
+        assert_eq!(check("kms", "CreateAlias", &[alias, key]), [alias, key]);
+        // Nothing of the right type: every resource of it.
+        assert_eq!(
+            check("kms", "Decrypt", &[alias]),
+            ["arn:aws:kms:eu-west-1:111122223333:key/*"]
+        );
+    }
+
+    #[test]
+    fn types_the_request_did_not_name_are_not_added() {
+        // Query can be limited to an index too, but a query of the table
+        // alone needs no index.
+        let table = "arn:aws:dynamodb:eu-west-1:111122223333:table/orders";
+        assert_eq!(check("dynamodb", "Query", &[table]), [table]);
+    }
+
+    #[test]
+    fn what_the_reference_cannot_judge_is_kept() {
+        let odd = "arn:aws:dynamodb:eu-west-1:111122223333:table/t";
+        assert_eq!(check("dynamodb", "NoSuchAction", &[odd]), [odd]);
+        assert_eq!(check("nosuchservice", "Get", &[odd]), [odd]);
+        // ec2:CreateTags takes more types than are listed.
+        assert_eq!(check("ec2", "CreateTags", &[odd]), [odd]);
+    }
 
     fn scoped(service: &str, action: &str, params: Value) -> Option<Vec<String>> {
         resources(service, action, &params, None, &PLACE)

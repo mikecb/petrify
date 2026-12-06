@@ -22,13 +22,13 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "src" / "sources" / "aws_reference.rs"
 URL = "https://servicereference.us-east-1.amazonaws.com/v1/{0}/{0}.json"
 
-# The services whose calls petrify scopes from this table. Others have
-# hand-written rules in cloudtrail.rs.
-SERVICES = ["ec2", "iam", "rds"]
+# The services whose calls petrify scopes from this table alone (aws_scope.rs).
+SCOPED = ["ec2", "iam", "rds"]
 
-# The services whose actions are checked for changing permissions: the ones
-# above and the ones cloudtrail.rs has rules for.
-FLAGGED = SERVICES + [
+# Every service with a table: the ones above, and the ones cloudtrail.rs has
+# hand-written rules for, whose results are checked against their table.
+# Their actions are also checked for changing permissions.
+SERVICES = SCOPED + [
     "dynamodb", "kms", "lambda", "logs", "s3", "secretsmanager", "sns", "sqs", "ssm", "sts",
 ]
 
@@ -41,11 +41,38 @@ KNOWN_ACTIONS = {
     "iam": {"GetRole": ["role"], "AttachRolePolicy": ["role"], "ListRoles": []},
     "ec2": {"DeleteVpc": ["vpc"], "AttachVolume": ["instance", "volume"], "DescribeInstances": []},
     "rds": {"DeleteDBInstance": None, "DescribeDBEngineVersions": None},
+    "dynamodb": {"Query": ["index", "table"], "ListTables": []},
+    "kms": {"CreateAlias": ["alias", "key"], "Decrypt": ["key"]},
+    "lambda": {"InvokeFunction": None},
+    "logs": {"DescribeLogGroups": None},
+    "s3": {"GetObject": ["accesspointobject", "object"], "ListBucket": None, "ListAllMyBuckets": []},
+    "secretsmanager": {"GetSecretValue": ["Secret"], "ListSecrets": []},
+    "sns": {"Publish": ["topic"], "ListTopics": []},
+    "sqs": {"SendMessage": ["queue"], "ListQueues": []},
+    "ssm": {"GetParameter": ["parameter"]},
+    "sts": {"AssumeRole": ["role"], "GetSessionToken": []},
 }
 KNOWN_ARNS = {
     "iam": {"role": "arn:${Partition}:iam::${Account}:role/${RoleNameWithPath}"},
     "ec2": {"image": "arn:${Partition}:ec2:${Region}::image/${ImageId}"},
     "rds": {"db": "arn:${Partition}:rds:${Region}:${Account}:db:${DbInstanceName}"},
+    "dynamodb": {"table": "arn:${Partition}:dynamodb:${Region}:${Account}:table/${TableName}"},
+    "kms": {"key": "arn:${Partition}:kms:${Region}:${Account}:key/${KeyId}"},
+    "lambda": {"function": "arn:${Partition}:lambda:${Region}:${Account}:function:${FunctionName}"},
+    "logs": {
+        "log-group": "arn:${Partition}:logs:${Region}:${Account}:log-group:${LogGroupName}",
+    },
+    "s3": {"object": "arn:${Partition}:s3:::${BucketName}/${ObjectName}"},
+    "secretsmanager": {
+        "Secret": "arn:${Partition}:secretsmanager:${Region}:${Account}:secret:${SecretId}",
+    },
+    "sns": {"topic": "arn:${Partition}:sns:${Region}:${Account}:${TopicName}"},
+    "sqs": {"queue": "arn:${Partition}:sqs:${Region}:${Account}:${QueueName}"},
+    "ssm": {
+        "parameter":
+            "arn:${Partition}:ssm:${Region}:${Account}:parameter/${ParameterNameWithoutLeadingSlash}",
+    },
+    "sts": {"role": "arn:${Partition}:iam::${Account}:role/${RoleNameWithPath}"},
 }
 
 
@@ -89,6 +116,10 @@ def main() -> None:
         "/// Stands in for the resource types of an action that takes too many.",
         'pub const MANY: &[&str] = &["*"];',
         "",
+        "/// The services whose calls are scoped from the reference alone; the others'",
+        "/// hand-written rules are checked against it.",
+        "pub const SCOPED: &[&str] = &[" + ", ".join(f'"{s}"' for s in SCOPED) + "];",
+        "",
         "/// The reference for a service, by its IAM prefix.",
         "pub fn service(prefix: &str) -> Option<&'static Service> {",
         "    match prefix {",
@@ -97,7 +128,7 @@ def main() -> None:
     lines += ["        _ => None,", "    }", "}"]
 
     counts = []
-    references = {service: fetch(service) for service in sorted(set(FLAGGED))}
+    references = {service: fetch(service) for service in SERVICES}
     for service in SERVICES:
         actions, arns = tables(references[service])
         for name, expected in KNOWN_ACTIONS[service].items():
@@ -130,7 +161,7 @@ def main() -> None:
     lines += [
         "",
         "/// Actions that AWS classes as permission management, as `service:Action`,",
-        "/// sorted. Covers: " + ", ".join(sorted(set(FLAGGED))) + ".",
+        "/// sorted. Covers: " + ", ".join(sorted(SERVICES)) + ".",
         "#[rustfmt::skip]",
         "pub static PERMISSION_MANAGEMENT: &[&str] = &[",
     ]
