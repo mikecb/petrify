@@ -1,0 +1,43 @@
+[package]
+name = "petrify-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+petrify = { path = ".." }
+
+# Not part of the main package's build: `cargo fuzz` needs a nightly compiler.
+[workspace]
+
+[[bin]]
+name = "cloud"
+path = "fuzz_targets/cloud.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "network"
+path = "fuzz_targets/network.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syscalls"
+path = "fuzz_targets/syscalls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "workloads"
+path = "fuzz_targets/workloads.rs"
+test = false
+doc = false
+bench = false
