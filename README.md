@@ -60,6 +60,24 @@ Version 0.5. How far each path has been tested:
 Read what it generates before applying it. [ROADMAP.md](ROADMAP.md) has what
 comes next.
 
+## Download
+
+Each [release](https://github.com/mikecb/petrify/releases) has static Linux
+binaries (x86_64, aarch64) and macOS binaries (Apple silicon, Intel). Every
+archive carries signed build provenance. Before unpacking one, check that it
+was built in this repository, by the release workflow, from that tag:
+
+```sh
+gh attestation verify petrify-x86_64-unknown-linux-musl.tar.gz \
+  --repo mikecb/petrify \
+  --signer-workflow mikecb/petrify/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.5.0
+```
+
+`SHA256SUMS` is there too, for a download check without
+[`gh`](https://cli.github.com). It shows the file arrived intact, not who
+built it.
+
 ## Build
 
 Needs a recent stable Rust toolchain (developed on 1.99 and 1.100) and a C
@@ -616,7 +634,8 @@ updates `Cargo.lock` to match), merge it, and push a tag `vX.Y.Z` on main. The
 Release workflow publishes only if the tag matches that version and is on
 main, the same checks pass on the tagged commit, and each binary builds and
 runs. It attaches static Linux binaries (x86_64, aarch64), macOS binaries
-(Apple silicon, Intel) and their SHA-256 checksums.
+(Apple silicon, Intel) and their SHA-256 checksums, attests the provenance
+of each, and checks that the attestation verifies before publishing.
 
 A pull request that changes the release workflow runs the builds as a dry
 run, without publishing.
