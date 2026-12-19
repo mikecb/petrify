@@ -6,6 +6,10 @@ name: Release
 #
 # A pull request that changes this file, or a manual run, does everything
 # except the tag checks and the publishing: a dry run of the builds.
+#
+# The publish job runs in the `release` environment, so a required reviewer
+# set on it in the repository's settings makes every release wait for a
+# person before anything is signed.
 on:
   push:
     tags: ["v*"]
@@ -24,6 +28,7 @@ jobs:
     name: Tag
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,6 +55,7 @@ jobs:
     # Run when the gates passed, and in a dry run, where they are skipped.
     if: ${{ !failure() && !cancelled() }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
@@ -96,6 +102,8 @@ jobs:
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
     permissions:
       contents: write
       # To sign the provenance as this workflow, and to store it.
