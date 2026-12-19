@@ -98,6 +98,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # To sign the provenance as this workflow, and to store it.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -106,8 +109,29 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: sha256sum petrify-*.tar.gz | tee SHA256SUMS
+      # Signed provenance for every archive: built in this repository, by
+      # this workflow, from the tagged commit.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: The provenance must verify with the command the README gives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for archive in dist/petrify-*.tar.gz; do
+            gh attestation verify "$archive" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+      # Created as a draft and published once the files are attached,
+      # because a published release cannot be added to.
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --draft dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false
